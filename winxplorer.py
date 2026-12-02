@@ -4,6 +4,7 @@ import os
 import sys
 from pathlib import Path
 import xml.etree.ElementTree as ET
+import json
 from datetime import datetime
 from urllib.parse import urlparse
 import gi
@@ -14,7 +15,7 @@ from PyQt6.QtGui import QIcon, QDesktopServices, QKeySequence, QShortcut, QFont,
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
     QHBoxLayout, QLabel, QToolButton, QPushButton, QLineEdit, QTabBar, QTreeWidget,
     QTreeWidgetItem, QSplitter, QProgressBar, QMenu, QMessageBox, QHeaderView,
-    QStyle, QFrame, QScrollArea, QStackedWidget, QGridLayout, QInputDialog, QSizePolicy)
+    QStyle, QFrame, QScrollArea, QStackedWidget, QGridLayout, QInputDialog, QSizePolicy, QButtonGroup)
 
 HOME = "winxplorer:home"
 PC = "winxplorer:pc"
@@ -296,6 +297,10 @@ class Window(QMainWindow):
         self.resize(1120, 720)
         self.setMinimumSize(760, 460)
         self.dark = True
+        self.home_mode="Recent"
+        self.favorites_path=Path(os.environ.get("XDG_CONFIG_HOME",str(Path.home()/".config")))/"winxplorer"/"favorites.json"
+        try: self.favorites=set(json.loads(self.favorites_path.read_text()))
+        except (OSError,ValueError,TypeError): self.favorites=set()
         self.setStyleSheet(stylesheet(self.dark))
         self.tabs_data = []
         self.token = 0
@@ -457,6 +462,7 @@ class Window(QMainWindow):
         self.stack.addWidget(self.tile_scroll)
         right.addWidget(self.stack,1)
         self.details_only=False
+        self.recent_table=None
         self.sort_key="name"
         self.sort_reverse=False
         self.status = QLabel("Ready",objectName="muted")
@@ -727,6 +733,7 @@ class Window(QMainWindow):
     def filter_rows(self,*_):
         if not hasattr(self,"table"): return
         term=self.search.text().casefold()
+        self.recent_table=None
         self.table.clear()
         visible=[r for r in self.rows if term in r["name"].casefold()]
         if self.current() not in (HOME,PC,NET):
@@ -793,29 +800,62 @@ class Window(QMainWindow):
         layout.addLayout(grid)
         if not rows: layout.addWidget(QLabel("No locations found. Refresh or enter a server address."))
         if self.current()==HOME:
-            layout.addSpacing(18)
-            recent_title=QLabel("⌄  Recent",objectName="sectionHeading")
-            layout.addWidget(recent_title)
-            divider=QFrame(objectName="rule"); divider.setFixedHeight(1); layout.addWidget(divider)
-            recent=QTreeWidget()
-            recent.setHeaderLabels(["Name","Folder","Date modified","Size"])
-            recent.setRootIsDecorated(False)
-            recent.setIconSize(QSize(20,20))
+            layout.addSpacing(13)
+            pills=QHBoxLayout(); pills.setSpacing(7)
+            pills.addWidget(QLabel("⌄"))
+            group=QButtonGroup(page); group.setExclusive(True)
+            for label,text in (("Recent","◷  Recent"),("Favourites","☆  Favourites"),("Shared","♧  Shared")):
+                button=QPushButton(text,objectName="homePill")
+                button.setCheckable(True); button.setChecked(self.home_mode==label)
+                group.addButton(button)
+                button.clicked.connect(lambda checked=False,mode=label:self.set_home_mode(mode))
+                pills.addWidget(button)
+            pills.addStretch(); layout.addLayout(pills)
+            recent=QTreeWidget(objectName="recentList")
+            self.recent_table=recent
+            recent.setHeaderLabels(["Name","Date modified","Location"])
+            recent.setRootIsDecorated(False); recent.setIconSize(QSize(30,30))
             recent.header().setSectionResizeMode(0,QHeaderView.ResizeMode.Stretch)
-            recent.header().setSectionResizeMode(1,QHeaderView.ResizeMode.Stretch)
-            for col in (2,3): recent.header().setSectionResizeMode(col,QHeaderView.ResizeMode.ResizeToContents)
-            found=[r for r in recent_files() if self.search.text().casefold() in r["name"].casefold()]
+            recent.header().setSectionResizeMode(1,QHeaderView.ResizeMode.ResizeToContents)
+            recent.header().setSectionResizeMode(2,QHeaderView.ResizeMode.Stretch)
+            if self.home_mode=="Recent": found=recent_files(30)
+            elif self.home_mode=="Favourites":
+                found=[]
+                for loc in sorted(self.favorites):
+                    f=Gio.File.new_for_uri(loc); path=f.get_path()
+                    if not path or not os.path.exists(path): continue
+                    found.append(dict(name=f.get_basename() or path,location=loc,directory=os.path.isdir(path),date="",folder=str(Path(path).parent),kind="Favourite"))
+            else:
+                found=[]
+                for mount in Gio.VolumeMonitor.get().get_mounts():
+                    if mount.get_root().is_native(): continue
+                    loc=mount.get_root().get_uri()
+                    found.append(dict(name=mount.get_name(),location=loc,directory=True,date="",folder=loc,kind="Mounted network share"))
+            found=[r for r in found if self.search.text().casefold() in r["name"].casefold()]
             for row in found:
-                item=QTreeWidgetItem([row["name"],row["folder"],row["date"],row["size"]])
-                item.setIcon(0,icon("text-x-generic"))
-                item.setData(0,Qt.ItemDataRole.UserRole,row)
-                recent.addTopLevelItem(item)
+                item=QTreeWidgetItem([row["name"],row.get("date",""),row.get("folder","")])
+                file=Gio.File.new_for_uri(row["location"])
+                path=file.get_path()
+                thumb=QPixmap()
+                if path and Path(path).suffix.lower() in (".jpg",".jpeg",".png",".webp"):
+                    from PyQt6.QtGui import QImageReader
+                    reader=QImageReader(path)
+                    dimensions=reader.size()
+                    if dimensions.isValid():
+                        dimensions.scale(QSize(40,40),Qt.AspectRatioMode.KeepAspectRatio)
+                        reader.setScaledSize(dimensions)
+                        thumb=QPixmap.fromImage(reader.read())
+                item.setIcon(0,QIcon(thumb) if not thumb.isNull() else icon("folder" if row["directory"] else "text-x-generic"))
+                item.setData(0,Qt.ItemDataRole.UserRole,row); recent.addTopLevelItem(item)
             recent.itemDoubleClicked.connect(lambda item,_:self.open_row(item.data(0,Qt.ItemDataRole.UserRole)))
-            recent.setMinimumHeight(min(440,40+32*len(found)))
-            recent.setMaximumHeight(min(440,40+32*len(found)))
-            layout.addWidget(recent)
-            if not found: layout.addWidget(QLabel("No recent local files in Ubuntu's recent-file history.",objectName="muted"))
-        layout.addStretch()
+            recent.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            recent.customContextMenuRequested.connect(lambda point,w=recent:self.recent_menu(w,point))
+            recent.setMinimumHeight(min(500,40+46*len(found)))
+            layout.addWidget(recent,1)
+            if not found:
+                message={"Recent":"No recent local files in Ubuntu's history.","Favourites":"Right-click a file and choose Add to favourites.","Shared":"No mounted network shares. Open Network to discover available locations."}[self.home_mode]
+                layout.addWidget(QLabel(message,objectName="muted"))
+        if self.current()!=HOME: layout.addStretch()
         self.tile_scroll.setWidget(page)
         self.stack.setCurrentIndex(1)
 
@@ -824,9 +864,34 @@ class Window(QMainWindow):
         elif not QDesktopServices.openUrl(QUrl(row["location"])):
             QMessageBox.warning(self,"Open","No application could open this file.")
 
+    def set_home_mode(self,mode):
+        self.home_mode=mode
+        self.filter_rows()
+
+    def recent_menu(self,widget,point):
+        item=widget.itemAt(point)
+        if not item: return
+        widget.setCurrentItem(item)
+        self.context_for(widget,point)
+
     def selected(self):
-        item=self.table.currentItem()
-        return item.data(0,Qt.ItemDataRole.UserRole) if item else None
+        widget=self.recent_table if self.stack.currentIndex()==1 else self.table
+        if widget is None: return None
+        items=widget.selectedItems()
+        return items[0].data(0,Qt.ItemDataRole.UserRole) if items else None
+
+    def toggle_favourite(self):
+        row=self.selected()
+        if not row: return
+        loc=row["location"]
+        if loc in self.favorites: self.favorites.remove(loc)
+        else: self.favorites.add(loc)
+        try:
+            self.favorites_path.parent.mkdir(parents=True,exist_ok=True)
+            tmp=self.favorites_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(sorted(self.favorites))); tmp.replace(self.favorites_path)
+        except OSError as e: QMessageBox.warning(self,"Favourites",str(e))
+        if self.current()==HOME: self.filter_rows()
 
     def open_item(self,item):
         row=item.data(0,Qt.ItemDataRole.UserRole)
@@ -834,7 +899,8 @@ class Window(QMainWindow):
         self.open_row(row)
 
     def open_selected(self):
-        if self.table.currentItem(): self.open_item(self.table.currentItem())
+        row=self.selected()
+        if row: self.open_row(row)
 
     def copy_path(self):
         row=self.selected()
@@ -851,11 +917,18 @@ class Window(QMainWindow):
         item=self.table.itemAt(point)
         if not item: return
         self.table.setCurrentItem(item)
+        self.context_for(self.table,point)
+
+    def context_for(self,widget,point):
+        row=self.selected()
+        if not row: return
         menu=QMenu(self)
         menu.addAction("Open",self.open_selected)
         menu.addAction("Copy path",self.copy_path)
+        if row["location"].startswith("file://"):
+            menu.addAction("Remove from favourites" if row["location"] in self.favorites else "Add to favourites",self.toggle_favourite)
         menu.addAction("Properties",self.properties)
-        menu.exec(self.table.viewport().mapToGlobal(point))
+        menu.exec(widget.viewport().mapToGlobal(point))
 
     def toggle_details(self):
         if self.current() in (HOME,PC,NET):
