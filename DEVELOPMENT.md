@@ -1,0 +1,47 @@
+# WinXplorer development preview v0.1
+
+## Ubuntu / Linux Mint test
+
+Install distro packages, not pip packages:
+
+```bash
+sudo apt update
+sudo apt install git python3-pyqt6 python3-gi gir1.2-glib-2.0 gvfs gvfs-backends gvfs-fuse
+git clone --branch develop https://github.com/shrek1802/WinXplorer.git
+cd WinXplorer
+/usr/bin/python3 -m py_compile winxplorer.py
+/usr/bin/python3 winxplorer.py
+```
+
+Use the system Python (not a virtual environment). No changes to your default file manager, graphics drivers, or file associations are made.
+
+## Actual UI screenshot test
+
+```bash
+/usr/bin/python3 winxplorer.py --smoke-test
+```
+
+This constructs the Home and This PC views and captures the running window into two PNG files in the current working directory. Compare these with the owner's Windows 11-style references. This is a basic smoke test only; not a full functionality test.
+
+## Implemented in the source
+
+- Custom Qt shell and light/dark styles, tabs and history, editable address and search fields.
+- Home shortcuts, mounted local drive tiles and capacity indicators.
+- File detail view, local directory browsing, open files with system applications.
+- GIO network namespace enumeration when Network is opened, periodic refresh while on Network, direct server URI browsing when accessible.
+- Copy path and basic properties; read-only Trash browsing when supported.
+- Original folder, drive and computer illustrations; other icons come from the installed theme.
+
+## Still to implement/test
+
+The app has not yet been run on a real Ubuntu desktop by the authoring environment. The appearance is not yet approved. Network results depend on GVfs backends, local network advertisements and permissions. Modern Windows WS-Discovery integration, SMB login/mount UI and persistent mapped drives are not implemented. Do not enable SMB1 as a workaround.
+
+No copy/move/delete/rename actions yet. No recursive search, drag-and-drop, thumbnail previews, native breadcrumb buttons, installer, or default-file-manager integration. No claim of feature parity with Windows Explorer. Do not publish a stable release until these features and file safety are tested. Current Network tiles are not classified into device types unless metadata can reliably support it in a future build.
+
+## Updating
+
+```bash
+cd WinXplorer
+git pull
+/usr/bin/python3 winxplorer.py
+```
