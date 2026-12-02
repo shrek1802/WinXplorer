@@ -45,3 +45,13 @@ cd WinXplorer
 git pull
 /usr/bin/python3 winxplorer.py
 ```
+
+## Visual refinement preview
+
+The current shell integrates tabs into the title bar using compositor-managed move/resize requests. To restore the native desktop frame if custom controls cause problems on your compositor:
+
+```bash
+/usr/bin/python3 winxplorer.py --native-frame
+```
+
+Home shows existing local files from the XDG recent-file history when available. Nothing is uploaded. Sort by name, modification time, type or size in normal folders. The New command can create a folder in local directories. The custom frame, Home history, sort controls and visual refinements require real desktop testing; no visual approval or stable-release claim has been made.
