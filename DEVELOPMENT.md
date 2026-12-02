@@ -71,3 +71,19 @@ If a disk is missing, compare with:
 ```bash
 lsblk -o NAME,TYPE,SIZE,FSTYPE,LABEL,MOUNTPOINTS,MODEL
 ```
+
+## Network discovery preview
+
+Install the optional Ubuntu discovery tools and ensure GVfs SMB support is present:
+
+```bash
+sudo apt install avahi-utils iproute2 gvfs-backends gvfs-fuse
+/usr/bin/python3 -m unittest -v test_network_discovery
+/usr/bin/python3 winxplorer.py
+```
+
+Open Network. GIO network enumeration, IPv4 WS-Discovery (UDP multicast port 3702, TTL 1), and Avahi SMB DNS-SD run concurrently in a worker. Devices are grouped as Computers, Network storage (name-based NAS heuristic), or Other network locations. WSD-only devices display their IP address; a DNS-SD name is preferred if both advertisements resolve to the same IP. Some duplicate records can remain if their addresses cannot be matched. F5 or the Refresh button starts a new discovery; the open Network page refreshes every 30 seconds when idle. No general port scan, SMB1 enablement, or firewall changes are performed.
+
+Click a discovered device to browse its SMB shares. If the native backend requests authentication, enter credentials in the GIO mount dialog; passwords are not saved by WinXplorer. If server-level browsing is blocked, use Connect to server with the exact URI (smb://HOST/SHARE), not a username/password embedded in a URL. Existing GVfs mounts can be shown in Home > Shared. Persistent mapped drives and automatic reconnection are not implemented yet.
+
+Windows must have network discovery and sharing enabled; NAS devices must advertise SMB services to be discovered automatically. This release uses IPv4 for discovery and has not been tested against real Windows or QNAP hardware in the authoring environment. The parser tests are included but have not been executed there. Keep Nautilus installed as a fallback.
