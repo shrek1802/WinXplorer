@@ -10,7 +10,7 @@ import gi
 gi.require_version("Gio", "2.0")
 from gi.repository import Gio, GLib
 from PyQt6.QtCore import Qt, QThreadPool, QRunnable, QObject, pyqtSignal, QUrl, QStorageInfo, QTimer, QSize, QRectF, QPointF, QEvent
-from PyQt6.QtGui import QIcon, QDesktopServices, QKeySequence, QShortcut, QFont, QPixmap, QPainter, QColor, QPen, QPainterPath
+from PyQt6.QtGui import QIcon, QDesktopServices, QKeySequence, QShortcut, QFont, QPixmap, QPainter, QColor, QPen, QPainterPath, QLinearGradient, QPolygonF
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
     QHBoxLayout, QLabel, QToolButton, QPushButton, QLineEdit, QTabBar, QTreeWidget,
     QTreeWidgetItem, QSplitter, QProgressBar, QMenu, QMessageBox, QHeaderView,
@@ -42,60 +42,70 @@ def size_text(n):
         n /= 1024
 
 def icon(name, fallback=QStyle.StandardPixmap.SP_FileIcon):
-    # Original geometric artwork for the most important shell icons.
-    if name.startswith("folder") or name in ("user-home","user-desktop","computer","drive-harddisk","network-workgroup"):
-        canvas=QPixmap(64,64)
-        canvas.fill(Qt.GlobalColor.transparent)
-        p=QPainter(canvas)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.setPen(Qt.PenStyle.NoPen)
-        if name.startswith("folder") or name=="user-home":
-            p.setBrush(QColor("#d9a13a")); p.drawRoundedRect(QRectF(4,11,28,23),5,5)
-            p.setBrush(QColor("#e8b64c")); p.drawRoundedRect(QRectF(4,18,56,41),5,5)
-            p.setBrush(QColor("#fff0bf")); p.drawRoundedRect(QRectF(9,22,46,29),3,3)
-            p.setBrush(QColor("#ffd16a")); p.drawRoundedRect(QRectF(4,30,56,29),5,5)
-            # Original pictograms, not copied Windows assets.
-            if name in ("folder-download","folder-documents","folder-pictures","folder-music","folder-videos","user-home"):
-                p.setBrush(QColor("#fff5d7")); p.drawRoundedRect(QRectF(32,31,25,24),4,4)
-                color=QColor({"folder-download":"#258b8f","folder-documents":"#4482bc","folder-pictures":"#39835d","folder-music":"#ad4f86","folder-videos":"#745ac0","user-home":"#a66b27"}[name])
-                pen=QPen(color,2.5)
-                pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-                pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-                p.setPen(pen)
-                def line(x,y,a,b): p.drawLine(QPointF(x,y),QPointF(a,b))
-                if name=="folder-download":
-                    line(44,35,44,48); line(39,43,44,48); line(49,43,44,48)
-                    line(37,51,51,51)
-                elif name=="folder-documents":
-                    p.setBrush(Qt.BrushStyle.NoBrush); p.drawRoundedRect(QRectF(39,35,12,16),1,1)
-                    line(42,40,48,40); line(42,44,48,44); line(42,48,47,48)
-                elif name=="folder-pictures":
-                    p.setBrush(Qt.BrushStyle.NoBrush); p.drawRoundedRect(QRectF(36,36,17,15),2,2)
-                    p.drawEllipse(QRectF(39,39,3,3)); line(37,49,44,43); line(44,43,51,49)
-                elif name=="folder-music":
-                    p.setBrush(color); p.drawEllipse(QRectF(38,46,6,5)); p.drawEllipse(QRectF(47,43,6,5))
-                    line(44,47,44,36); line(53,45,53,34); line(44,36,53,34)
-                elif name=="folder-videos":
-                    p.setBrush(Qt.BrushStyle.NoBrush); p.drawRoundedRect(QRectF(36,37,17,14),2,2)
-                    line(42,40,48,44); line(48,44,42,48); line(42,48,42,40)
-                else:
-                    line(36,43,44,36); line(44,36,52,43); line(39,43,39,51); line(39,51,49,51); line(49,51,49,43)
-                p.setPen(Qt.PenStyle.NoPen)
-
-        elif name=="drive-harddisk":
-            p.setBrush(QColor("#aeb7c3")); p.drawRoundedRect(QRectF(6,14,52,38),7,7)
-            p.setBrush(QColor("#e2e7ed")); p.drawRoundedRect(QRectF(9,17,46,24),4,4)
-            p.setBrush(QColor("#536474")); p.drawRoundedRect(QRectF(9,42,46,7),2,2)
-            p.setBrush(QColor("#68c7a0")); p.drawEllipse(QRectF(45,44,4,4))
+    palette={
+        "user-desktop":("#0877ae","#25b1dc","#0965ad"),
+        "folder-download":("#168e82","#43c8af","#078a86"),
+        "folder-documents":("#527fa6","#a6c3de","#527da5"),
+        "folder-pictures":("#126eb7","#4cb8f2","#1364b1"),
+        "folder-music":("#d76871","#f9a4ae","#bc4d80"),
+        "folder-videos":("#7446af","#bf8ce9","#7644bb"),
+        "folder":("#c38a20","#ffda78","#e7a52f"),
+        "folder-home":("#c38a20","#ffda78","#e7a52f"),
+    }
+    if name not in palette and name not in ("user-home","computer","drive-harddisk","network-workgroup","user-trash"):
+        if name.startswith("folder"): name="folder"
         else:
-            p.setBrush(QColor("#a9b7c6")); p.drawRoundedRect(QRectF(5,6,54,40),4,4)
-            p.setBrush(QColor("#2478bd")); p.drawRoundedRect(QRectF(9,10,46,32),2,2)
-            p.setBrush(QColor("#67b6e7")); p.drawRoundedRect(QRectF(10,11,43,15),2,2)
-            p.setBrush(QColor("#a9b7c6")); p.drawRect(QRectF(28,46,8,10)); p.drawRoundedRect(QRectF(18,55,28,4),2,2)
-        p.end()
-        return QIcon(canvas)
-    result = QIcon.fromTheme(name)
-    return result if not result.isNull() else QApplication.style().standardIcon(fallback)
+            result=QIcon.fromTheme(name)
+            return result if not result.isNull() else QApplication.style().standardIcon(fallback)
+    canvas=QPixmap(96,96); canvas.fill(Qt.GlobalColor.transparent)
+    p=QPainter(canvas); p.setRenderHint(QPainter.RenderHint.Antialiasing); p.scale(1.5,1.5)
+    p.setPen(Qt.PenStyle.NoPen)
+    def gradient(y,h,colors):
+        g=QLinearGradient(0,y,0,y+h); g.setColorAt(0,QColor(colors[0])); g.setColorAt(1,QColor(colors[1])); return g
+    def poly(points,color):
+        p.setBrush(QColor(color)); p.drawPolygon(QPolygonF([QPointF(x,y) for x,y in points]))
+    def line(x,y,a,b): p.drawLine(QPointF(x,y),QPointF(a,b))
+    if name in palette:
+        back,top,bottom=palette[name]
+        p.setBrush(QColor(back)); p.drawRoundedRect(QRectF(3,9,28,23),3,3)
+        p.setBrush(gradient(16,40,(top,back))); p.drawRoundedRect(QRectF(3,16,58,40),4,4)
+        p.setBrush(QColor("#e7f2fb")); p.drawRoundedRect(QRectF(8,19,48,30),2,2)
+        p.setBrush(gradient(25,34,(top,bottom))); p.drawRoundedRect(QRectF(3,25,58,33),4,4)
+        pen=QPen(QColor("#f6fbff"),3.5); pen.setCapStyle(Qt.PenCapStyle.RoundCap); pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin); p.setPen(pen)
+        if name=="folder-download":
+            line(32,30,32,46); line(25,39,32,46); line(39,39,32,46); line(23,51,41,51)
+        elif name=="folder-documents":
+            p.setBrush(Qt.BrushStyle.NoBrush); p.drawRoundedRect(QRectF(23,29,18,24),2,2)
+            for y in (35,41,47): line(27,y,37,y)
+        elif name=="folder-pictures":
+            p.setPen(Qt.PenStyle.NoPen); poly([(12,54),(28,34),(43,54)],"#e8f5ff"); poly([(29,54),(45,40),(56,54)],"#a6d7f7")
+            p.setBrush(QColor("#e9f6ff")); p.drawEllipse(QRectF(44,30,8,8))
+        elif name=="folder-music":
+            p.setBrush(QColor("#fff2f4")); p.drawEllipse(QRectF(21,44,9,7)); line(30,47,30,31); line(30,31,42,36); line(42,36,42,40)
+        elif name=="folder-videos":
+            p.setPen(Qt.PenStyle.NoPen); poly([(25,29),(44,41),(25,53)],"#fff4ff")
+        elif name=="user-desktop":
+            p.setBrush(Qt.BrushStyle.NoBrush); p.drawRoundedRect(QRectF(19,30,26,17),2,2); line(32,47,32,52); line(26,52,38,52)
+    elif name=="user-home":
+        poly([(6,30),(32,7),(58,30),(52,36),(32,19),(12,36)],"#d9a78c")
+        p.setBrush(QColor("#e8e0d6")); p.drawRoundedRect(QRectF(13,29,38,29),3,3)
+        p.setBrush(QColor("#8699a8")); p.drawRoundedRect(QRectF(27,39,12,19),2,2)
+    elif name=="user-trash":
+        p.setBrush(QColor("#b8c5ce")); p.drawRoundedRect(QRectF(14,16,36,42),5,5); p.drawRoundedRect(QRectF(10,10,44,7),2,2)
+        p.setBrush(QColor("#679987")); p.drawEllipse(QRectF(24,29,16,16))
+    elif name=="drive-harddisk":
+        p.setBrush(gradient(10,42,("#e3e8ee","#8e9cae"))); p.drawRoundedRect(QRectF(5,12,54,41),6,6)
+        p.setBrush(QColor("#4d5968")); p.drawRoundedRect(QRectF(8,41,48,9),2,2)
+        p.setBrush(QColor("#67d4a7")); p.drawEllipse(QRectF(46,44,4,4))
+    else:
+        p.setBrush(QColor("#a9b7c6")); p.drawRoundedRect(QRectF(4,6,56,42),4,4)
+        p.setBrush(gradient(10,32,("#55c5f5","#1265b3"))); p.drawRoundedRect(QRectF(8,10,48,33),2,2)
+        p.setBrush(QColor("#a9b7c6")); p.drawRect(QRectF(28,48,8,9)); p.drawRoundedRect(QRectF(19,56,26,4),2,2)
+        if name=="network-workgroup":
+            p.setBrush(QColor("#63c9a9")); p.drawEllipse(QRectF(39,33,23,23))
+            p.setPen(QPen(QColor("#e1fff7"),1.5)); p.drawEllipse(QRectF(44,33,13,23)); p.drawLine(QPointF(40,44),QPointF(61,44))
+    p.end()
+    return QIcon(canvas)
 
 def title_for(location):
     if location == HOME: return "Home"
@@ -228,7 +238,7 @@ def recent_files(limit=16):
 
 def stylesheet(dark):
     bg, panel, field, hover, selected, fg, muted, border, accent = (
-        ("#202020","#191919","#2b2b2b","#353535","#333c46","#f5f5f5","#b7b7b7","#343434","#a5d1ff") if dark else
+        ("#202020","#191919","#292c34","#303030","#343434","#f5f5f5","#b7b7b7","#343434","#63c8f5") if dark else
         ("#f3f3f3","#ffffff","#ffffff","#e8eef6","#cce1f9","#202020","#606060","#dcdcdc","#145da0"))
     return f"""
     QWidget {{ color: {fg}; font-size: 15px; }}
@@ -248,7 +258,14 @@ def stylesheet(dark):
     QToolButton#navButton {{ padding: 3px; }}
     QToolButton#windowButton {{ border: 0; border-radius: 0; padding: 0; }}
     QToolButton#windowClose:hover {{ background: #c42b35; border-radius: 0; }}
-    QWidget#tabStrip {{ border-bottom: 1px solid {border}; }}
+    QWidget#tabStrip {{ border-bottom: 1px solid {border}; background: {("#131a28" if dark else "#e5ebf3")}; }}
+    QWidget#navBar {{ background: {("#20252f" if dark else "#edf1f6")}; }}
+    QPushButton#homePill {{ background: {hover}; border: 0; border-radius: 16px; padding: 7px 14px; }}
+    QPushButton#homePill:checked {{ background: {accent}; color: {("#14222d" if dark else "#ffffff")}; }}
+    QTreeWidget#recentList::item {{ height: 44px; border: 1px solid transparent; }}
+    QTreeWidget#recentList::item:selected {{ border: 1px solid {accent}; border-radius: 4px; }}
+    QLabel#tileSub {{ color: {muted}; font-size: 13px; }}
+    QLabel#pinMark {{ color: {muted}; font-size: 12px; }}
     QLabel#sectionHeading {{ font-size: 17px; font-weight: 600; color: {fg}; }}
     QTreeWidget {{ border: 0; outline: 0; }}
     QTreeWidget::item {{ height: 28px; padding: 1px 6px; border: 1px solid transparent; }}
@@ -366,18 +383,23 @@ class Window(QMainWindow):
         for sym, cb, tip in [("open",self.open_selected,"Open"),("copy",self.copy_path,"Copy path"),
                               ("properties",self.properties,"Properties"),("network",self.connect_server,"Connect to server")]:
             command.addWidget(self.tool(sym,cb,tip))
-        command.addStretch()
         command.addWidget(self.tool("sort",self.sort_menu,"Sort files","Sort"))
         command.addWidget(self.tool("view",self.toggle_details,"Change view","View"))
         command.addWidget(self.tool("more",self.more_menu,"More options"))
+        command.addStretch()
         outer.addWidget(commandbox)
         split = QSplitter(Qt.Orientation.Horizontal)
         self.side = QTreeWidget()
         self.side.setHeaderHidden(True)
-        self.side.setRootIsDecorated(False)
-        self.side.setIndentation(0)
+        self.side.setRootIsDecorated(True)
+        self.side.setIndentation(15)
         self.side.setObjectName("sidebar")
         self.side.setIconSize(QSize(22,22))
+        self.side.setColumnCount(2)
+        self.side.header().setStretchLastSection(False)
+        self.side.header().setSectionResizeMode(0,QHeaderView.ResizeMode.Stretch)
+        self.side.header().setSectionResizeMode(1,QHeaderView.ResizeMode.Fixed)
+        self.side.setColumnWidth(1,22)
         self.side.setMinimumWidth(220)
         self.side.setMaximumWidth(320)
         self.side.itemClicked.connect(lambda item,_: self.navigate(item.data(0,Qt.ItemDataRole.UserRole)))
@@ -388,12 +410,21 @@ class Window(QMainWindow):
             item = QTreeWidgetItem([name])
             item.setIcon(0,icon(ico,QStyle.StandardPixmap.SP_DirIcon))
             item.setData(0,Qt.ItemDataRole.UserRole,loc)
+            if any(name==folder[0] for folder in FOLDERS): item.setText(1,"⌖")
             self.side.addTopLevelItem(item)
+            if name=="This PC": self.pc_item=item
             if name in ("Home folder","Videos"):
                 spacer=QTreeWidgetItem(["────────────────"])
                 spacer.setFlags(Qt.ItemFlag.NoItemFlags)
                 spacer.setForeground(0,QColor("#555555"))
                 self.side.addTopLevelItem(spacer)
+        for storage in QStorageInfo.mountedVolumes():
+            path=storage.rootPath()
+            if not storage.isValid() or not storage.isReady() or (path!="/" and not path.startswith(("/media/","/mnt/","/run/media/"))): continue
+            child=QTreeWidgetItem([storage.displayName() or path])
+            child.setIcon(0,icon("drive-harddisk")); child.setData(0,Qt.ItemDataRole.UserRole,uri(path))
+            self.pc_item.addChild(child)
+        self.pc_item.setExpanded(True)
         sidepanel=QWidget(objectName="sidePanel")
         side_layout=QVBoxLayout(sidepanel)
         side_layout.setContentsMargins(8,8,8,0)
@@ -666,8 +697,7 @@ class Window(QMainWindow):
         self.table.clear()
         self.status.setText("Loading…")
         if loc==HOME:
-            rows=[dict(name=name,location=uri(user_dir(key,name)),directory=True,kind="Pinned folder",icon=ico) for name,ico,key in FOLDERS]
-            rows.append(dict(name="Home folder",location=uri(str(Path.home())),directory=True,kind="Folder",icon="user-home"))
+            rows=[dict(name=name,location=uri(user_dir(key,name)),directory=True,kind="Stored locally",icon=ico) for name,ico,key in FOLDERS]
             self.render_result(self.token,rows,"")
         elif loc==PC:
             rows=[]
@@ -726,16 +756,13 @@ class Window(QMainWindow):
         layout.setSpacing(10)
         label=QLabel({HOME:"⌄  Quick access",PC:"⌄  Devices and drives",NET:"⌄  Discovered network locations"}[self.current()],objectName="sectionHeading")
         layout.addWidget(label)
-        line=QFrame(objectName="rule")
-        line.setFixedHeight(1)
-        layout.addWidget(line)
         grid=QGridLayout()
         grid.setHorizontalSpacing(10); grid.setVerticalSpacing(8)
         grid.setAlignment(Qt.AlignmentFlag.AlignTop|Qt.AlignmentFlag.AlignLeft)
-        columns=max(1,min(6,max(1,self.stack.width()-30)//270))
+        columns=max(1,min(3 if self.current()==HOME else 5,max(1,self.stack.width()-30)//270))
         for index,row in enumerate(rows):
             tile=QWidget(objectName="tile")
-            tile.setFixedSize(258,82)
+            tile.setFixedSize(258,78)
             t=QHBoxLayout(tile)
             t.setContentsMargins(5,4,6,4)
             t.setSpacing(8)
@@ -747,7 +774,7 @@ class Window(QMainWindow):
             b.clicked.connect(lambda checked=False,r=row:self.open_row(r))
             t.addWidget(b)
             col=QVBoxLayout()
-            col.setContentsMargins(0,8,0,8)
+            col.setContentsMargins(0,2,0,2)
             col.setSpacing(2)
             name=QPushButton(row["name"])
             name.setStyleSheet("text-align:left; padding:0;")
@@ -757,9 +784,10 @@ class Window(QMainWindow):
             if "percent" in row:
                 bar=QProgressBar(); bar.setRange(0,100); bar.setValue(row["percent"]); bar.setTextVisible(False); bar.setFixedHeight(7)
                 col.addWidget(bar)
-            label=QLabel(row.get("size") or row.get("kind",""),objectName="muted")
+            label=QLabel(row.get("size") or row.get("kind",""),objectName="tileSub")
             label.setWordWrap(True)
             col.addWidget(label)
+            if self.current()==HOME: col.addWidget(QLabel("⌖",objectName="pinMark"))
             t.addLayout(col,1)
             grid.addWidget(tile,index//columns,index%columns)
         layout.addLayout(grid)
