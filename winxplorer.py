@@ -6,6 +6,9 @@ from pathlib import Path
 import xml.etree.ElementTree as ET
 import json
 import subprocess
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from network_discovery import discover_wsd, discover_mdns, merge_rows
 from datetime import datetime
 from urllib.parse import urlparse
 import gi
@@ -16,7 +19,7 @@ from PyQt6.QtGui import QIcon, QDesktopServices, QKeySequence, QShortcut, QFont,
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
     QHBoxLayout, QLabel, QToolButton, QPushButton, QLineEdit, QTabBar, QTreeWidget,
     QTreeWidgetItem, QSplitter, QProgressBar, QMenu, QMessageBox, QHeaderView,
-    QStyle, QFrame, QScrollArea, QStackedWidget, QGridLayout, QInputDialog, QSizePolicy, QButtonGroup)
+    QStyle, QFrame, QScrollArea, QStackedWidget, QGridLayout, QInputDialog, QSizePolicy, QButtonGroup, QDialog, QDialogButtonBox, QFormLayout, QCheckBox)
 
 HOME = "winxplorer:home"
 PC = "winxplorer:pc"
@@ -54,7 +57,7 @@ def icon(name, fallback=QStyle.StandardPixmap.SP_FileIcon):
         "folder":("#c38a20","#ffda78","#e7a52f"),
         "folder-home":("#c38a20","#ffda78","#e7a52f"),
     }
-    if name not in palette and name not in ("user-home","computer","drive-harddisk","network-workgroup","user-trash"):
+    if name not in palette and name not in ("user-home","computer","drive-harddisk","network-workgroup","user-trash","network-storage"):
         if name.startswith("folder"): name="folder"
         else:
             result=QIcon.fromTheme(name)
@@ -95,6 +98,11 @@ def icon(name, fallback=QStyle.StandardPixmap.SP_FileIcon):
     elif name=="user-trash":
         p.setBrush(QColor("#b8c5ce")); p.drawRoundedRect(QRectF(14,16,36,42),5,5); p.drawRoundedRect(QRectF(10,10,44,7),2,2)
         p.setBrush(QColor("#679987")); p.drawEllipse(QRectF(24,29,16,16))
+    elif name=="network-storage":
+        p.setBrush(gradient(5,53,("#b7c2d1","#536174"))); p.drawRoundedRect(QRectF(11,5,42,54),5,5)
+        for x in (16,34):
+            p.setBrush(QColor("#263746")); p.drawRoundedRect(QRectF(x,12,14,39),2,2)
+            p.setBrush(QColor("#70d5ad")); p.drawEllipse(QRectF(x+5,43,4,4))
     elif name=="drive-harddisk":
         p.setBrush(gradient(10,42,("#e3e8ee","#8e9cae"))); p.drawRoundedRect(QRectF(5,12,54,41),6,6)
         p.setBrush(QColor("#4d5968")); p.drawRoundedRect(QRectF(8,41,48,9),2,2)
@@ -183,39 +191,75 @@ def title_for(location):
 class Result(QObject):
     ready = pyqtSignal(int, object, str)
 
+def gio_rows(location, timeout=12):
+    rows=[]
+    cancellable=Gio.Cancellable()
+    timer=threading.Timer(timeout,cancellable.cancel)
+    timer.daemon=True; timer.start()
+    try:
+        folder=Gio.File.new_for_uri(location)
+        enum=folder.enumerate_children(ATTR,Gio.FileQueryInfoFlags.NONE,cancellable)
+        try:
+            while True:
+                info=enum.next_file(cancellable)
+                if info is None: break
+                child=enum.get_child(info)
+                kind=info.get_file_type()
+                target=info.get_attribute_string("standard::target-uri")
+                directory=kind==Gio.FileType.DIRECTORY
+                shortcut=kind in (Gio.FileType.SHORTCUT,Gio.FileType.MOUNTABLE)
+                stamp=info.get_attribute_uint64("time::modified")
+                try: date=datetime.fromtimestamp(stamp).strftime("%d/%m/%Y %H:%M") if stamp else ""
+                except (ValueError,OSError,OverflowError): date=""
+                gicon=info.get_icon()
+                names=gicon.get_names() if isinstance(gicon,Gio.ThemedIcon) else []
+                row=dict(name=info.get_display_name(),location=target or child.get_uri(),
+                    directory=directory or shortcut,date=date,timestamp=stamp,size_bytes=info.get_size(),
+                    kind="File folder" if directory else ("Network location" if shortcut else "File"),
+                    size="" if directory or shortcut else size_text(info.get_size()),
+                    icon=names[0] if names else ("folder" if directory else "text-x-generic"))
+                if location==NET:
+                    row["network_group"]="Other network locations"
+                    row["source"]="gio"
+                    if row["location"].startswith("smb://"):
+                        parsed=urlparse(row["location"])
+                        if parsed.hostname and parsed.path in ("","/"):
+                            row.update(network_group="Computers",kind="SMB file server",icon="computer")
+                            try:
+                                import ipaddress
+                                row["address"]=str(ipaddress.ip_address(parsed.hostname))
+                            except ValueError: pass
+                    row["directory"]=True
+                rows.append(row)
+        finally: enum.close(cancellable)
+        return rows,""
+    except GLib.Error as e:
+        prefix="AUTH_REQUIRED: " if e.matches(Gio.io_error_quark(),Gio.IOErrorEnum.NOT_MOUNTED) or e.matches(Gio.io_error_quark(),Gio.IOErrorEnum.PERMISSION_DENIED) else ""
+        return rows,prefix+str(e)
+    finally: timer.cancel()
+
 class Scan(QRunnable):
     def __init__(self, token, location, signal):
         super().__init__()
-        self.token, self.location, self.signal = token, location, signal
+        self.token,self.location,self.signal=token,location,signal
     def run(self):
-        rows = []
         try:
-            folder = Gio.File.new_for_uri(self.location)
-            enum = folder.enumerate_children(ATTR, Gio.FileQueryInfoFlags.NONE, None)
-            try:
-                while True:
-                    info = enum.next_file(None)
-                    if info is None: break
-                    child = enum.get_child(info)
-                    kind = info.get_file_type()
-                    target = info.get_attribute_string("standard::target-uri")
-                    directory = kind == Gio.FileType.DIRECTORY
-                    shortcut = kind in (Gio.FileType.SHORTCUT, Gio.FileType.MOUNTABLE)
-                    stamp = info.get_attribute_uint64("time::modified")
-                    try: date = datetime.fromtimestamp(stamp).strftime("%d/%m/%Y %H:%M") if stamp else ""
-                    except (ValueError, OSError, OverflowError): date = ""
-                    gicon = info.get_icon()
-                    names = gicon.get_names() if isinstance(gicon, Gio.ThemedIcon) else []
-                    rows.append(dict(name=info.get_display_name(), location=target or child.get_uri(),
-                                     directory=directory or shortcut, date=date, timestamp=stamp, size_bytes=info.get_size(),
-                                     kind="File folder" if directory else ("Network location" if shortcut else "File"),
-                                     size="" if directory or shortcut else size_text(info.get_size()),
-                                     icon=names[0] if names else ("folder" if directory else "text-x-generic")))
-            finally: enum.close(None)
-            rows.sort(key=lambda r: (not r["directory"], r["name"].casefold()))
-            self.signal.ready.emit(self.token, rows, "")
+            if self.location==NET:
+                with ThreadPoolExecutor(max_workers=3) as pool:
+                    native=pool.submit(gio_rows,NET,8)
+                    wsd=pool.submit(discover_wsd)
+                    mdns=pool.submit(discover_mdns)
+                    rows,error=native.result()
+                    for future in (wsd,mdns):
+                        try: rows.extend(future.result())
+                        except Exception: pass
+                self.signal.ready.emit(self.token,merge_rows(rows),"")
+            else:
+                rows,error=gio_rows(self.location)
+                rows.sort(key=lambda r:(not r["directory"],r["name"].casefold()))
+                self.signal.ready.emit(self.token,rows,error)
         except Exception as e:
-            self.signal.ready.emit(self.token, [], str(e))
+            self.signal.ready.emit(self.token,[],str(e))
 
 def symbol(name, dark=True):
     pix=QPixmap(48,48)
@@ -374,6 +418,8 @@ class Window(QMainWindow):
         self.dark = True
         self.home_mode="Recent"
         self.clipboard_file=None
+        self.remote_mount=None
+        self.mount_attempted=set()
         self.favorites_path=Path(os.environ.get("XDG_CONFIG_HOME",str(Path.home()/".config")))/"winxplorer"/"favorites.json"
         try: self.favorites=set(json.loads(self.favorites_path.read_text()))
         except (OSError,ValueError,TypeError): self.favorites=set()
@@ -498,6 +544,7 @@ class Window(QMainWindow):
             if any(name==folder[0] for folder in FOLDERS): item.setText(1,"⌖")
             self.side.addTopLevelItem(item)
             if name=="This PC": self.pc_item=item
+            if name=="Network": self.network_item=item
             if name in ("Home folder","Videos"):
                 spacer=QTreeWidgetItem(["────────────────"])
                 spacer.setFlags(Qt.ItemFlag.NoItemFlags)
@@ -561,6 +608,9 @@ class Window(QMainWindow):
         self.network_timer=QTimer(self)
         self.network_timer.timeout.connect(self.auto_discover)
         self.network_timer.start(30000)
+        self.glib_timer=QTimer(self)
+        self.glib_timer.timeout.connect(self.pump_glib)
+        self.glib_timer.start(50)
         if self.custom_frame: QApplication.instance().installEventFilter(self)
 
     def toggle_maximize(self):
@@ -648,6 +698,76 @@ class Window(QMainWindow):
         process.finished.connect(complete)
         process.errorOccurred.connect(failed)
         process.start("udisksctl",["mount","--block-device",dev])
+
+    def pump_glib(self):
+        context=GLib.MainContext.default()
+        for _ in range(8):
+            if not context.pending(): break
+            context.iteration(False)
+
+    def sync_network_tree(self,rows):
+        expanded=self.network_item.isExpanded()
+        self.network_item.takeChildren()
+        for row in rows:
+            child=QTreeWidgetItem([row["name"]])
+            child.setIcon(0,icon(row.get("icon","computer")))
+            child.setData(0,Qt.ItemDataRole.UserRole,row["location"])
+            child.setToolTip(0,row["location"])
+            self.network_item.addChild(child)
+        self.network_item.setExpanded(expanded or self.current()==NET)
+
+    def ask_credentials(self,operation,message,default_user,default_domain,flags):
+        # GTK/GVfs supplies the authentication challenge; no password is put into a URI or log.
+        dialog=QDialog(self)
+        dialog.setWindowTitle("Connect to network share")
+        form=QFormLayout(dialog)
+        label=QLabel(message); label.setWordWrap(True); form.addRow(label)
+        username=QLineEdit(default_user or "")
+        domain=QLineEdit(default_domain or "")
+        password=QLineEdit(); password.setEchoMode(QLineEdit.EchoMode.Password)
+        guest=QCheckBox("Connect as guest")
+        if flags & Gio.AskPasswordFlags.ANONYMOUS_SUPPORTED: form.addRow(guest)
+        if flags & Gio.AskPasswordFlags.NEED_USERNAME: form.addRow("Username",username)
+        if flags & Gio.AskPasswordFlags.NEED_DOMAIN: form.addRow("Domain / workgroup",domain)
+        if flags & Gio.AskPasswordFlags.NEED_PASSWORD: form.addRow("Password",password)
+        buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept); buttons.rejected.connect(dialog.reject); form.addRow(buttons)
+        if dialog.exec()!=QDialog.DialogCode.Accepted:
+            operation.reply(Gio.MountOperationResult.ABORTED); return
+        operation.set_anonymous(guest.isChecked())
+        operation.set_username(username.text()); operation.set_domain(domain.text()); operation.set_password(password.text())
+        operation.set_password_save(Gio.PasswordSave.NEVER)
+        operation.reply(Gio.MountOperationResult.HANDLED)
+
+    def ask_mount_question(self,operation,message,choices):
+        choice,ok=QInputDialog.getItem(self,"Connect to server",message,list(choices),0,False)
+        if ok:
+            operation.set_choice(list(choices).index(choice)); operation.reply(Gio.MountOperationResult.HANDLED)
+        else: operation.reply(Gio.MountOperationResult.ABORTED)
+
+    def authenticate_remote(self,location):
+        if self.remote_mount is not None: return
+        file=Gio.File.new_for_uri(location)
+        operation=Gio.MountOperation()
+        operation.connect("ask-password",self.ask_credentials)
+        operation.connect("ask-question",self.ask_mount_question)
+        cancel=Gio.Cancellable()
+        self.remote_mount=(file,operation,cancel)
+        self.mount_attempted.add(location)
+        self.status.setText("Connecting to network share…")
+        def done(source,result,*_):
+            self.remote_mount=None
+            try: source.mount_enclosing_volume_finish(result)
+            except GLib.Error as e:
+                if not e.matches(Gio.io_error_quark(),Gio.IOErrorEnum.ALREADY_MOUNTED):
+                    self.status.setText("Connection failed: "+str(e))
+                    QMessageBox.warning(self,"Connect to server","Unable to connect. "+str(e)+"\\nTry entering the full share address, for example smb://server/share.")
+                    return
+            if self.current()==location: self.refresh()
+        try: file.mount_enclosing_volume(Gio.MountMountFlags.NONE,operation,cancel,done,None)
+        except Exception as e:
+            self.remote_mount=None
+            self.status.setText(str(e))
 
     def auto_discover(self):
         if self.current()==NET and not self.search.text() and self.pool.activeThreadCount()==0:
@@ -805,7 +925,11 @@ class Window(QMainWindow):
     def connect_server(self):
         from PyQt6.QtWidgets import QInputDialog
         value,ok=QInputDialog.getText(self,"Connect to server","Server address (e.g. smb://nas/share):",text="smb://")
-        if ok and "://" in value: self.navigate(value.strip())
+        if ok and "://" in value:
+            location=value.strip()
+            self.mount_attempted.discard(location)
+            if location==self.current(): self.refresh()
+            else: self.navigate(location)
 
     def refresh(self):
         self.token+=1
@@ -848,8 +972,12 @@ class Window(QMainWindow):
         self.rows=rows
         if error:
             self.table.clear()
-            self.status.setText(error)
+            self.status.setText(error.removeprefix("AUTH_REQUIRED: "))
+            location=self.current()
+            if error.startswith("AUTH_REQUIRED: ") and location.startswith(("smb://","sftp://","ftp://","ftps://")) and location not in self.mount_attempted:
+                self.authenticate_remote(location)
             return
+        if self.current()==NET: self.sync_network_tree(rows)
         self.filter_rows()
 
     def filter_rows(self,*_):
@@ -866,7 +994,7 @@ class Window(QMainWindow):
             visible.sort(key=lambda row:not row["directory"])
         if self.current() in (HOME,PC,NET) and not self.details_only:
             self.render_tiles(visible)
-            self.status.setText(f"{len(visible)} items" + (" • F5 to refresh network discovery" if self.current()==NET else ""))
+            self.status.setText(f"{len(visible)} items" + (" • Local network discovery • F5 to refresh" if self.current()==NET else ""))
             return
         self.stack.setCurrentIndex(0)
         count=0
@@ -883,13 +1011,27 @@ class Window(QMainWindow):
         layout=QVBoxLayout(page)
         layout.setContentsMargins(9,8,9,8)
         layout.setSpacing(10)
-        label=QLabel({HOME:"⌄  Quick access",PC:"⌄  Devices and drives",NET:"⌄  Discovered network locations"}[self.current()],objectName="sectionHeading")
+        label=QLabel({HOME:"⌄  Quick access",PC:"⌄  Devices and drives",NET:"⌄  Network locations"}[self.current()],objectName="sectionHeading")
         layout.addWidget(label)
         grid=QGridLayout()
         grid.setHorizontalSpacing(10); grid.setVerticalSpacing(8)
         grid.setAlignment(Qt.AlignmentFlag.AlignTop|Qt.AlignmentFlag.AlignLeft)
         columns=max(1,min(3 if self.current()==HOME else 5,max(1,self.stack.width()-30)//(312 if self.current()==PC else 270)))
+        group_name=None
+        group_index=0
+        if self.current()==NET:
+            controls=QHBoxLayout()
+            controls.addWidget(self.button("Connect to server",self.connect_server))
+            controls.addWidget(self.button("Refresh",self.refresh))
+            controls.addStretch(); layout.addLayout(controls)
         for index,row in enumerate(rows):
+            if self.current()==NET and group_name!=row.get("network_group","Other network locations"):
+                if group_name is not None: layout.addLayout(grid)
+                group_name=row.get("network_group","Other network locations")
+                layout.addWidget(QLabel("⌄  "+group_name,objectName="sectionHeading"))
+                grid=QGridLayout(); grid.setHorizontalSpacing(10); grid.setVerticalSpacing(8)
+                grid.setAlignment(Qt.AlignmentFlag.AlignTop|Qt.AlignmentFlag.AlignLeft)
+                group_index=0
             tile=QWidget(objectName="tile")
             tile.setFixedSize(300,88) if self.current()==PC else tile.setFixedSize(258,78)
             t=QHBoxLayout(tile)
@@ -919,9 +1061,11 @@ class Window(QMainWindow):
             col.addWidget(label)
             if self.current()==HOME: col.addWidget(QLabel("⌖",objectName="pinMark"))
             t.addLayout(col,1)
-            grid.addWidget(tile,index//columns,index%columns)
+            n=group_index if self.current()==NET else index
+            grid.addWidget(tile,n//columns,n%columns)
+            group_index+=1
         layout.addLayout(grid)
-        if not rows: layout.addWidget(QLabel("No locations found. Refresh or enter a server address."))
+        if not rows: layout.addWidget(QLabel("No network locations found. Check network discovery / SMB sharing on the other devices or enter a server address." if self.current()==NET else "No locations found."))
         if self.current()==HOME:
             layout.addSpacing(13)
             pills=QHBoxLayout(); pills.setSpacing(7)
