@@ -6,6 +6,8 @@ on:
     branches: [develop]
     paths:
       - winxplorer.py
+      - network_discovery.py
+      - test_network_discovery.py
       - .github/workflows/visual-smoke.yml
 
 permissions:
@@ -26,7 +28,8 @@ jobs:
           QT_QPA_PLATFORM: offscreen
           QT_SCALE_FACTOR: "1"
         run: |
-          /usr/bin/python3 -m py_compile winxplorer.py
+          /usr/bin/python3 -m py_compile winxplorer.py network_discovery.py
+          /usr/bin/python3 -m unittest -v test_network_discovery
           /usr/bin/python3 winxplorer.py --smoke-test
           test -s winxplorer-home.png
           test -s winxplorer-this-pc.png
