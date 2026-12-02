@@ -9,6 +9,9 @@ import subprocess
 import shutil
 import stat
 from explorer_context import ExplorerMenu
+from local_listing import scan_local
+from functools import lru_cache
+import time
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from network_discovery import discover_wsd, discover_mdns, merge_rows
@@ -49,6 +52,7 @@ def size_text(n):
             return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
         n /= 1024
 
+@lru_cache(maxsize=256)
 def icon(name, fallback=QStyle.StandardPixmap.SP_FileIcon):
     palette={
         "user-desktop":("#0877ae","#25b1dc","#0965ad"),
@@ -194,9 +198,9 @@ def title_for(location):
 class Result(QObject):
     ready = pyqtSignal(int, object, str)
 
-def gio_rows(location, timeout=12):
+def gio_rows(location, timeout=12, cancellable=None):
     rows=[]
-    cancellable=Gio.Cancellable()
+    cancellable=cancellable if cancellable is not None else Gio.Cancellable()
     timer=threading.Timer(timeout,cancellable.cancel)
     timer.daemon=True; timer.start()
     try:
@@ -241,6 +245,18 @@ def gio_rows(location, timeout=12):
         return rows,prefix+str(e)
     finally: timer.cancel()
 
+class StorageResult(QObject):
+    ready=pyqtSignal(object,object)
+
+class StorageScan(QRunnable):
+    def __init__(self,signal):
+        super().__init__()
+        self.signal=signal
+    def run(self):
+        try: rows,errors=storage_rows()
+        except Exception as e: rows,errors=[],[str(e)]
+        self.signal.ready.emit(rows,errors)
+
 class TransferResult(QObject):
     done=pyqtSignal(str,bool,str,str)
 
@@ -277,27 +293,35 @@ class LocalTransfer(QRunnable):
         self.signal.done.emit(self.source_uri,self.move,self.destination_uri,error)
 
 class Scan(QRunnable):
-    def __init__(self, token, location, signal):
+    def __init__(self, token, location, signal, cancel):
         super().__init__()
         self.token,self.location,self.signal=token,location,signal
+        self.cancel=cancel
     def run(self):
         try:
-            if self.location==NET:
+            if self.cancel.is_cancelled(): return
+            if self.location.startswith("file://"):
+                path=Gio.File.new_for_uri(self.location).get_path()
+                if not path: raise ValueError("Invalid local path")
+                rows=scan_local(path,self.cancel.is_cancelled)
+                rows.sort(key=lambda r:(not r["directory"],r["name"].casefold()))
+                if not self.cancel.is_cancelled(): self.signal.ready.emit(self.token,rows,"")
+            elif self.location==NET:
                 with ThreadPoolExecutor(max_workers=3) as pool:
-                    native=pool.submit(gio_rows,NET,8)
+                    native=pool.submit(gio_rows,NET,8,self.cancel)
                     wsd=pool.submit(discover_wsd)
                     mdns=pool.submit(discover_mdns)
                     rows,error=native.result()
                     for future in (wsd,mdns):
                         try: rows.extend(future.result())
                         except Exception: pass
-                self.signal.ready.emit(self.token,merge_rows(rows),"")
+                if not self.cancel.is_cancelled(): self.signal.ready.emit(self.token,merge_rows(rows),"")
             else:
-                rows,error=gio_rows(self.location)
+                rows,error=gio_rows(self.location,cancellable=self.cancel)
                 rows.sort(key=lambda r:(not r["directory"],r["name"].casefold()))
-                self.signal.ready.emit(self.token,rows,error)
+                if not self.cancel.is_cancelled(): self.signal.ready.emit(self.token,rows,error)
         except Exception as e:
-            self.signal.ready.emit(self.token,[],str(e))
+            if not self.cancel.is_cancelled(): self.signal.ready.emit(self.token,[],str(e))
 
 def symbol(name, dark=True):
     pix=QPixmap(48,48)
@@ -476,7 +500,24 @@ class Window(QMainWindow):
         self.signal = Result()
         self.signal.ready.connect(self.render_result)
         self.pool = QThreadPool.globalInstance()
+        self.nav_pool=QThreadPool(self)
+        self.nav_pool.setMaxThreadCount(4)
+        self.scan_cancel=None
+        self.storage_result=StorageResult()
+        self.storage_result.ready.connect(self.storage_finished)
+        self.storage_busy=False
+        self.storage_updated=0
+        self.pending_mount=None
         self.rows = []
+        self.render_serial=0
+        self.render_queue=[]
+        self.clipboard_cached=None
+        self.resize_timer=QTimer(self)
+        self.resize_timer.setSingleShot(True)
+        self.resize_timer.timeout.connect(self.resize_tiles)
+        self.row_timer=QTimer(self)
+        self.row_timer.setSingleShot(True)
+        self.row_timer.timeout.connect(self.append_rows)
         self.root = QWidget(objectName="shell")
         self.setCentralWidget(self.root)
         outer = QVBoxLayout(self.root)
@@ -599,7 +640,7 @@ class Window(QMainWindow):
                 spacer.setFlags(Qt.ItemFlag.NoItemFlags)
                 spacer.setForeground(0,QColor("#555555"))
                 self.side.addTopLevelItem(spacer)
-        self.drive_rows,self.drive_errors=storage_rows()
+        self.drive_rows,self.drive_errors=[],[]
         self.mount_process=None
         self.sync_drive_tree()
         self.pc_item.setExpanded(True)
@@ -654,7 +695,9 @@ class Window(QMainWindow):
             shortcut.activated.connect(cb)
             self.shortcuts.append(shortcut)
         self.add_tab(HOME)
-        QApplication.clipboard().dataChanged.connect(self.update_commands)
+        QApplication.clipboard().dataChanged.connect(self.clipboard_changed)
+        QTimer.singleShot(0,self.clipboard_changed)
+        QTimer.singleShot(0,self.request_storage)
         self.network_timer=QTimer(self)
         self.network_timer.timeout.connect(self.auto_discover)
         self.network_timer.start(30000)
@@ -702,6 +745,30 @@ class Window(QMainWindow):
         self.sort_key=key; self.sort_reverse=reverse
         self.filter_rows()
 
+    def request_storage(self):
+        if self.storage_busy: return
+        self.storage_busy=True
+        self.pool.start(StorageScan(self.storage_result))
+
+    def storage_finished(self,rows,errors):
+        self.storage_busy=False
+        self.storage_updated=time.monotonic()
+        # Retain the last successful inventory on an unexpected scan failure.
+        if rows or not errors: self.drive_rows=rows
+        self.drive_errors=errors
+        self.sync_drive_tree()
+        pending=self.pending_mount
+        self.pending_mount=None
+        if pending:
+            device,origin=pending
+            mounted=next((r for r in self.drive_rows if r.get("device")==device and r.get("mounted")),None)
+            if mounted and self.current()==origin:
+                self.navigate(mounted["location"])
+                return
+        if self.current()==PC:
+            self.render_result(self.token,self.drive_rows,"")
+            if self.drive_errors: self.status.setText(self.status.text()+" • Some device information unavailable")
+
     def sync_drive_tree(self):
         self.pc_item.takeChildren()
         for row in self.drive_rows:
@@ -736,20 +803,18 @@ class Window(QMainWindow):
         dev=row["device"]
         process=QProcess(self)
         self.mount_process=process
+        origin=self.current()
         self.status.setText("Mounting "+row["name"]+"…")
         def complete(code,status):
             msg=bytes(process.readAllStandardError()).decode(errors="replace")
             self.mount_process=None
             process.deleteLater()
-            self.drive_rows,self.drive_errors=storage_rows()
-            self.sync_drive_tree()
             if code!=0:
                 QMessageBox.warning(self,"Mount drive",msg or "Unable to mount the device.")
                 self.refresh()
                 return
-            mounted=next((r for r in self.drive_rows if r.get("device")==dev and r.get("mounted")),None)
-            if mounted: self.navigate(mounted["location"])
-            else: self.refresh()
+            self.pending_mount=(dev,origin)
+            self.request_storage()
         def failed(error):
             if error==QProcess.ProcessError.FailedToStart:
                 self.mount_process=None
@@ -830,7 +895,7 @@ class Window(QMainWindow):
             self.status.setText(str(e))
 
     def auto_discover(self):
-        if self.current()==NET and not self.search.text() and self.pool.activeThreadCount()==0 and QApplication.activePopupWidget() is None:
+        if self.current()==NET and not self.search.text() and self.nav_pool.activeThreadCount()==0 and QApplication.activePopupWidget() is None:
             self.refresh()
 
     def button(self,text,callback,tip=None):
@@ -993,6 +1058,11 @@ class Window(QMainWindow):
             else: self.navigate(location)
 
     def refresh(self):
+        if self.scan_cancel is not None: self.scan_cancel.cancel()
+        self.nav_pool.clear()
+        self.scan_cancel=Gio.Cancellable()
+        self.row_timer.stop()
+        self.render_queue=[]
         self.token+=1
         loc=self.current()
         hist,pos=self.tabs_data[self.tabs.currentIndex()]
@@ -1012,7 +1082,10 @@ class Window(QMainWindow):
                 item.setSelected(True)
                 break
         self.rows=[]
+        self.search.blockSignals(True)
         self.search.clear()
+        self.search.blockSignals(False)
+        self.recent_table=None
         self.stack.setCurrentIndex(0)
         self.table.clear()
         self.update_commands()
@@ -1021,12 +1094,10 @@ class Window(QMainWindow):
             rows=[dict(name=name,location=uri(user_dir(key,name)),directory=True,kind="Stored locally",icon=ico) for name,ico,key in FOLDERS]
             self.render_result(self.token,rows,"")
         elif loc==PC:
-            self.drive_rows,self.drive_errors=storage_rows()
-            self.sync_drive_tree()
-            self.render_result(self.token,self.drive_rows,"")
-            if self.drive_errors: self.status.setText(self.status.text()+" • Some device information unavailable")
+            if self.drive_rows: self.render_result(self.token,self.drive_rows,"")
+            self.request_storage()
         else:
-            self.pool.start(Scan(self.token,loc,self.signal))
+            self.nav_pool.start(Scan(self.token,loc,self.signal,self.scan_cancel))
 
     def render_result(self,token,rows,error):
         if token!=self.token: return
@@ -1043,6 +1114,8 @@ class Window(QMainWindow):
 
     def filter_rows(self,*_):
         if not hasattr(self,"table"): return
+        self.row_timer.stop()
+        self.render_queue=[]
         term=self.search.text().casefold()
         self.recent_table=None
         self.table.clear()
@@ -1058,14 +1131,33 @@ class Window(QMainWindow):
             self.status.setText(f"{len(visible)} items" + (" • Local network discovery • F5 to refresh" if self.current()==NET else ""))
             return
         self.stack.setCurrentIndex(0)
-        count=0
-        for row in visible:
+        self.render_queue=visible
+        self.render_index=0
+        self.render_total=len(visible)
+        self.append_rows()
+
+    def append_rows(self):
+        if not self.render_queue:
+            self.status.setText(f"{getattr(self,'render_total',0)} items")
+            return
+        start=self.render_index
+        end=min(start+160,len(self.render_queue))
+        items=[]
+        for row in self.render_queue[start:end]:
             item=QTreeWidgetItem([row["name"],row.get("date",""),row.get("kind",""),row.get("size","")])
             item.setData(0,Qt.ItemDataRole.UserRole,row)
             item.setIcon(0,icon(row.get("icon","folder"),QStyle.StandardPixmap.SP_DirIcon if row["directory"] else QStyle.StandardPixmap.SP_FileIcon))
-            self.table.addTopLevelItem(item)
-            count+=1
-        self.status.setText(f"{count} items" + (" • Refresh to discover network devices" if self.current()==NET else ""))
+            items.append(item)
+        self.table.setUpdatesEnabled(False)
+        try: self.table.addTopLevelItems(items)
+        finally: self.table.setUpdatesEnabled(True)
+        self.render_index=end
+        if end<len(self.render_queue):
+            self.status.setText(f"Showing {end} of {self.render_total} items…")
+            self.row_timer.start(1)
+        else:
+            self.render_queue=[]
+            self.status.setText(f"{self.render_total} items")
 
     def render_tiles(self,rows):
         page=QWidget(objectName="tilePage")
@@ -1223,14 +1315,18 @@ class Window(QMainWindow):
         if not url.isLocalFile() or not os.path.isabs(url.toLocalFile()): return None
         return url.toString(QUrl.ComponentFormattingOption.FullyEncoded),move
 
+    def clipboard_changed(self):
+        self.clipboard_cached=self.clipboard_source()
+        self.update_commands()
+
     def update_commands(self):
         if not hasattr(self,"stack") or not hasattr(self,"recent_table"): return
         row=self.selected()
-        local=self.local_actionable(row)
+        local=bool(row and not row.get("drive") and row["location"].startswith("file://"))
         for key in ("cut","copy","rename","trash"):
             self.file_buttons[key].setEnabled(local and not self.transfer_busy)
         self.file_buttons["share"].setEnabled(bool(row))
-        self.file_buttons["paste"].setEnabled(bool(not self.transfer_busy and self.clipboard_source() and self.current().startswith("file://")))
+        self.file_buttons["paste"].setEnabled(bool(not self.transfer_busy and self.clipboard_cached and self.current().startswith("file://")))
 
     def stage_file(self,move,row=None):
         row=row if row is not None else self.selected()
@@ -1451,10 +1547,14 @@ class Window(QMainWindow):
             b=self.tabs.tabButton(i,QTabBar.ButtonPosition.RightSide)
             if b: b.setIcon(symbol("close",self.dark))
 
+    def resize_tiles(self):
+        if hasattr(self,"stack") and self.stack.currentIndex()==1 and QApplication.activePopupWidget() is None:
+            self.filter_rows()
+
     def resizeEvent(self,event):
         super().resizeEvent(event)
         if hasattr(self,"stack") and self.stack.currentIndex()==1:
-            QTimer.singleShot(0,self.filter_rows)
+            self.resize_timer.start(180)
 
 def main():
     app=QApplication(sys.argv)
@@ -1471,6 +1571,10 @@ def main():
             try:
                 window.grab().save("winxplorer-home.png")
                 window.navigate(PC)
+                deadline=time.monotonic()+8
+                while window.storage_busy and time.monotonic()<deadline:
+                    app.processEvents(); time.sleep(0.02)
+                app.processEvents()
                 window.grab().save("winxplorer-this-pc.png")
                 window.navigate(HOME)
                 app.processEvents()
