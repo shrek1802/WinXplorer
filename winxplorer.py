@@ -53,6 +53,34 @@ def icon(name, fallback=QStyle.StandardPixmap.SP_FileIcon):
             p.setBrush(QColor("#e8b64c")); p.drawRoundedRect(QRectF(4,18,56,41),5,5)
             p.setBrush(QColor("#fff0bf")); p.drawRoundedRect(QRectF(9,22,46,29),3,3)
             p.setBrush(QColor("#ffd16a")); p.drawRoundedRect(QRectF(4,30,56,29),5,5)
+            # Original pictograms, not copied Windows assets.
+            if name in ("folder-download","folder-documents","folder-pictures","folder-music","folder-videos","user-home"):
+                p.setBrush(QColor("#fff5d7")); p.drawRoundedRect(QRectF(32,31,25,24),4,4)
+                color=QColor({"folder-download":"#258b8f","folder-documents":"#4482bc","folder-pictures":"#39835d","folder-music":"#ad4f86","folder-videos":"#745ac0","user-home":"#a66b27"}[name])
+                pen=QPen(color,2.5)
+                pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+                p.setPen(pen)
+                def line(x,y,a,b): p.drawLine(QPointF(x,y),QPointF(a,b))
+                if name=="folder-download":
+                    line(44,35,44,48); line(39,43,44,48); line(49,43,44,48)
+                    line(37,51,51,51)
+                elif name=="folder-documents":
+                    p.setBrush(Qt.BrushStyle.NoBrush); p.drawRoundedRect(QRectF(39,35,12,16),1,1)
+                    line(42,40,48,40); line(42,44,48,44); line(42,48,47,48)
+                elif name=="folder-pictures":
+                    p.setBrush(Qt.BrushStyle.NoBrush); p.drawRoundedRect(QRectF(36,36,17,15),2,2)
+                    p.drawEllipse(QRectF(39,39,3,3)); line(37,49,44,43); line(44,43,51,49)
+                elif name=="folder-music":
+                    p.setBrush(color); p.drawEllipse(QRectF(38,46,6,5)); p.drawEllipse(QRectF(47,43,6,5))
+                    line(44,47,44,36); line(53,45,53,34); line(44,36,53,34)
+                elif name=="folder-videos":
+                    p.setBrush(Qt.BrushStyle.NoBrush); p.drawRoundedRect(QRectF(36,37,17,14),2,2)
+                    line(42,40,48,44); line(48,44,42,48); line(42,48,42,40)
+                else:
+                    line(36,43,44,36); line(44,36,52,43); line(39,43,39,51); line(39,51,49,51); line(49,51,49,43)
+                p.setPen(Qt.PenStyle.NoPen)
+
         elif name=="drive-harddisk":
             p.setBrush(QColor("#aeb7c3")); p.drawRoundedRect(QRectF(6,14,52,38),7,7)
             p.setBrush(QColor("#e2e7ed")); p.drawRoundedRect(QRectF(9,17,46,24),4,4)
@@ -310,6 +338,7 @@ class Window(QMainWindow):
         right.setContentsMargins(12,8,12,4)
         right.setSpacing(5)
         self.heading = QLabel("Home",objectName="groupTitle")
+        self.heading.setParent(surface)
         self.heading.hide()
         self.table = QTreeWidget()
         self.table.setHeaderLabels(["Name","Date modified","Type","Size"])
@@ -415,7 +444,9 @@ class Window(QMainWindow):
         menu.addAction("Connect to server",self.connect_server)
         menu.addAction("Copy path",self.copy_path)
         menu.addAction("Properties",self.properties)
-        menu.exec(self.mapToGlobal(self.rect().topRight())+__import__("PyQt6.QtCore",fromlist=["QPoint"]).QPoint(-200,120))
+        button=self.sender()
+        if isinstance(button,QWidget): menu.exec(button.mapToGlobal(button.rect().bottomLeft()))
+        else: menu.exec(self.mapToGlobal(self.rect().topRight()))
 
     def new_folder(self):
         if not self.current().startswith("file://"): return
@@ -521,8 +552,8 @@ class Window(QMainWindow):
             if item.data(0,Qt.ItemDataRole.UserRole)==loc:
                 item.setSelected(True)
                 break
-        self.search.clear()
         self.rows=[]
+        self.search.clear()
         self.stack.setCurrentIndex(0)
         self.table.clear()
         self.status.setText("Loading…")
