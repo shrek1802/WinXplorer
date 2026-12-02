@@ -61,3 +61,13 @@ Home shows existing local files from the XDG recent-file history when available.
 Reference family: https://www.phonandroid.com/windows-11-va-faciliter-la-gestion-de-vos-fichiers-partages-voici-comment.html (dark Home screenshot with Recent, Favorites and Shared pills). Design measurements use logical pixels; compare at matching scale and window dimensions. Original coloured artwork is drawn by the app, not copied from Windows. Preserve dark blue-grey title/navigation area, neutral content surface, grouped sidebar with expandable drives, three-column quick access where space permits, and compact toolbar sequence.
 
 Recent reads XDG history; Favourites are stored locally; Shared lists currently mounted non-local GVfs shares, not cloud-shared documents. Toolbar copy/cut/paste currently supports individual local files only; no overwrite, no recursive transfer or progress queue. Rename and trash use GIO, trash requests confirmation. Test on disposable files only. Share-like button copies the location, not a cloud share. All new behavior and visuals remain unverified on a real desktop. GitHub Actions workflow is intended to capture screenshots of the actual UI; it has not yet been confirmed successful.
+
+## Drive inventory update
+
+This PC uses lsblk (util-linux) plus QStorageInfo, instead of filtering only /media, /mnt and /run/media. It shows ordinary mounted data filesystems at other paths and ordinary unmounted filesystems, plus blank whole disks with no recognised filesystem. System/EFI/recovery partitions and swap, encrypted or RAID/LVM member containers are intentionally not offered as normal mountable data volumes. Click an unmounted data volume to request a mount through udisksctl (udisks2); no sudo, formatting, partition edits or automatic mounting. Refresh with F5. Drive tiles and the sidebar share the same inventory. The inventory is not a full disk-management tool. Test on Ubuntu before release.
+
+If a disk is missing, compare with:
+
+```bash
+lsblk -o NAME,TYPE,SIZE,FSTYPE,LABEL,MOUNTPOINTS,MODEL
+```
