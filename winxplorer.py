@@ -3,12 +3,13 @@
 import os
 import sys
 from pathlib import Path
+import xml.etree.ElementTree as ET
 from datetime import datetime
 from urllib.parse import urlparse
 import gi
 gi.require_version("Gio", "2.0")
 from gi.repository import Gio, GLib
-from PyQt6.QtCore import Qt, QThreadPool, QRunnable, QObject, pyqtSignal, QUrl, QStorageInfo, QTimer, QSize, QRectF, QPointF
+from PyQt6.QtCore import Qt, QThreadPool, QRunnable, QObject, pyqtSignal, QUrl, QStorageInfo, QTimer, QSize, QRectF, QPointF, QEvent
 from PyQt6.QtGui import QIcon, QDesktopServices, QKeySequence, QShortcut, QFont, QPixmap, QPainter, QColor, QPen, QPainterPath
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
     QHBoxLayout, QLabel, QToolButton, QPushButton, QLineEdit, QTabBar, QTreeWidget,
@@ -131,7 +132,7 @@ class Scan(QRunnable):
                     gicon = info.get_icon()
                     names = gicon.get_names() if isinstance(gicon, Gio.ThemedIcon) else []
                     rows.append(dict(name=info.get_display_name(), location=target or child.get_uri(),
-                                     directory=directory or shortcut, date=date,
+                                     directory=directory or shortcut, date=date, timestamp=stamp, size_bytes=info.get_size(),
                                      kind="File folder" if directory else ("Network location" if shortcut else "File"),
                                      size="" if directory or shortcut else size_text(info.get_size()),
                                      icon=names[0] if names else ("folder" if directory else "text-x-generic")))
@@ -160,7 +161,10 @@ def symbol(name, dark=True):
     elif name=="refresh":
         p.drawArc(QRectF(4,4,16,16),40*16,300*16); line(19,3,19,10); line(19,10,12,10)
     elif name=="plus": line(5,12,19,12); line(12,5,12,19)
-    elif name=="close": line(7,7,17,17); line(17,7,7,17)
+    elif name=="close": line(6,6,18,18); line(18,6,6,18)
+    elif name=="minimize": line(5,12,19,12)
+    elif name=="maximize": p.drawRect(QRectF(5,5,14,14))
+    elif name=="restore": p.drawRect(QRectF(4,8,12,12)); line(8,4,20,4); line(20,4,20,16)
     elif name=="search": p.drawEllipse(QRectF(3,3,12,12)); line(14,14,21,21)
     elif name=="copy":
         p.drawRoundedRect(QRectF(8,7,12,14),2,2); line(4,16,4,3); line(4,3,15,3)
@@ -182,16 +186,56 @@ def symbol(name, dark=True):
     p.end()
     return QIcon(pix)
 
+class TitleGrip(QWidget):
+    """Empty title-strip space: compositor-managed move and maximize."""
+    def mousePressEvent(self,event):
+        if event.button()==Qt.MouseButton.LeftButton:
+            handle=self.window().windowHandle()
+            if handle: handle.startSystemMove()
+            event.accept()
+        else: super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self,event):
+        if event.button()==Qt.MouseButton.LeftButton:
+            self.window().toggle_maximize()
+            event.accept()
+        else: super().mouseDoubleClickEvent(event)
+
+def recent_files(limit=16):
+    source=Path(os.environ.get("XDG_DATA_HOME",str(Path.home()/".local/share")))/"recently-used.xbel"
+    try:
+        if source.stat().st_size>10_000_000: return []
+        root=ET.parse(source).getroot()
+    except (OSError,ET.ParseError):
+        return []
+    rows=[]
+    bookmarks=sorted(root.findall("bookmark"),key=lambda b:b.get("modified",""),reverse=True)
+    for book in bookmarks:
+        loc=book.get("href","")
+        if not loc.startswith("file://"): continue
+        f=Gio.File.new_for_uri(loc)
+        path=f.get_path()
+        if not path or not os.path.isfile(path): continue
+        try: stat=os.stat(path)
+        except OSError: continue
+        rows.append(dict(name=f.get_basename() or path,location=loc,directory=False,
+                         kind=Path(path).suffix.upper().lstrip(".") or "File",
+                         date=datetime.fromtimestamp(stat.st_mtime).strftime("%d/%m/%Y %H:%M"),
+                         size=size_text(stat.st_size),icon="text-x-generic",
+                         folder=str(Path(path).parent)))
+        if len(rows)>=limit: break
+    return rows
+
 def stylesheet(dark):
     bg, panel, field, hover, selected, fg, muted, border, accent = (
-        ("#202020","#191919","#2b2b2b","#353535","#3d4651","#f5f5f5","#b7b7b7","#343434","#a5d1ff") if dark else
+        ("#202020","#191919","#2b2b2b","#353535","#333c46","#f5f5f5","#b7b7b7","#343434","#a5d1ff") if dark else
         ("#f3f3f3","#ffffff","#ffffff","#e8eef6","#cce1f9","#202020","#606060","#dcdcdc","#145da0"))
     return f"""
-    QWidget {{ color: {fg}; font-size: 14px; }}
+    QWidget {{ color: {fg}; font-size: 15px; }}
     QMainWindow, QWidget#shell, QWidget#tabStrip, QWidget#navBar {{ background: {bg}; }}
     QWidget#surface, QWidget#sidePanel, QWidget#tilePage, QTreeWidget, QScrollArea {{ background: {panel}; }}
     QWidget#commandBar {{ background: {bg}; border-top: 1px solid {border}; border-bottom: 1px solid {border}; }}
-    QTabBar::tab {{ background: {bg}; width: 178px; height: 36px; padding: 0 10px; border: 0; margin-right: 2px; }}
+    QTabBar::tab {{ background: {bg}; width: 210px; height: 39px; padding: 0 12px; border: 0; margin-right: 2px; }}
     QTabBar::tab:selected {{ background: {field}; border-top-left-radius: 7px; border-top-right-radius: 7px; }}
     QTabBar::tab:hover {{ background: {hover}; }}
     QLineEdit, QWidget#addressShell {{ background: {field}; border: 1px solid {border}; border-radius: 6px; }}
@@ -202,11 +246,15 @@ def stylesheet(dark):
     QPushButton:hover, QToolButton:hover {{ background: {hover}; }}
     QPushButton:disabled, QToolButton:disabled {{ color: {muted}; }}
     QToolButton#navButton {{ padding: 3px; }}
+    QToolButton#windowButton {{ border: 0; border-radius: 0; padding: 0; }}
+    QToolButton#windowClose:hover {{ background: #c42b35; border-radius: 0; }}
+    QWidget#tabStrip {{ border-bottom: 1px solid {border}; }}
+    QLabel#sectionHeading {{ font-size: 17px; font-weight: 600; color: {fg}; }}
     QTreeWidget {{ border: 0; outline: 0; }}
     QTreeWidget::item {{ height: 28px; padding: 1px 6px; border: 1px solid transparent; }}
     QTreeWidget::item:hover {{ background: {hover}; }}
     QTreeWidget::item:selected {{ background: {selected}; color: {fg}; border-color: #607080; }}
-    QTreeWidget#sidebar::item {{ height: 34px; padding-left: 8px; border-radius: 4px; }}
+    QTreeWidget#sidebar::item {{ height: 36px; padding-left: 8px; border-radius: 4px; }}
     QHeaderView::section {{ background: {panel}; color: {muted}; border: 0; border-right: 1px solid {border}; padding: 8px; }}
     QSplitter::handle {{ background: {border}; width: 1px; }}
     QLabel#muted {{ color: {muted}; font-size: 13px; background: transparent; }}
@@ -224,7 +272,10 @@ def stylesheet(dark):
 class Window(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("WinXplorer — Development preview")
+        self.setWindowTitle("WinXplorer")
+        self.custom_frame="--native-frame" not in sys.argv
+        if self.custom_frame:
+            self.setWindowFlag(Qt.WindowType.FramelessWindowHint,True)
         self.resize(1120, 720)
         self.setMinimumSize(760, 460)
         self.dark = True
@@ -253,7 +304,19 @@ class Window(QMainWindow):
         self.tabs.tabCloseRequested.connect(self.close_tab)
         tabrow.addWidget(self.tabs)
         tabrow.addWidget(self.tool("plus", lambda: self.add_tab(HOME), "New tab"))
-        tabrow.addStretch()
+        grip=TitleGrip()
+        grip.setMinimumWidth(28)
+        grip.setSizePolicy(QSizePolicy.Policy.Expanding,QSizePolicy.Policy.Expanding)
+        tabrow.addWidget(grip,1)
+        self.max_button=None
+        if self.custom_frame:
+            for sym,callback,tip in [("minimize",self.showMinimized,"Minimize"),("maximize",self.toggle_maximize,"Maximize or restore"),("close",self.close,"Close window")]:
+                b=self.tool(sym,callback,tip)
+                b.setObjectName("windowClose" if sym=="close" else "windowButton")
+                b.setFixedSize(46,40)
+                b.setIconSize(QSize(17,17))
+                tabrow.addWidget(b)
+                if sym=="maximize": self.max_button=b
         outer.addWidget(tabstrip)
         navbox=QWidget(objectName="navBar")
         nav = QHBoxLayout(navbox)
@@ -288,11 +351,13 @@ class Window(QMainWindow):
         self.search_action=self.search.addAction(symbol("search",self.dark),QLineEdit.ActionPosition.LeadingPosition)
         self.search.setFixedHeight(38)
         self.search.setMinimumWidth(160)
-        self.search.setMaximumWidth(310)
-        nav.addWidget(self.search,0)
+        self.search.setMaximumWidth(330)
+        self.search.setSizePolicy(QSizePolicy.Policy.Preferred,QSizePolicy.Policy.Fixed)
+        nav.addWidget(self.search,1)
+        nav.setStretchFactor(self.address_shell,4)
         outer.addWidget(navbox)
         commandbox=QWidget(objectName="commandBar")
-        commandbox.setFixedHeight(48)
+        commandbox.setFixedHeight(52)
         command = QHBoxLayout(commandbox)
         command.setContentsMargins(10,3,10,3)
         command.setSpacing(5)
@@ -302,6 +367,7 @@ class Window(QMainWindow):
                               ("properties",self.properties,"Properties"),("network",self.connect_server,"Connect to server")]:
             command.addWidget(self.tool(sym,cb,tip))
         command.addStretch()
+        command.addWidget(self.tool("sort",self.sort_menu,"Sort files","Sort"))
         command.addWidget(self.tool("view",self.toggle_details,"Change view","View"))
         command.addWidget(self.tool("more",self.more_menu,"More options"))
         outer.addWidget(commandbox)
@@ -312,7 +378,7 @@ class Window(QMainWindow):
         self.side.setIndentation(0)
         self.side.setObjectName("sidebar")
         self.side.setIconSize(QSize(22,22))
-        self.side.setMinimumWidth(190)
+        self.side.setMinimumWidth(220)
         self.side.setMaximumWidth(320)
         self.side.itemClicked.connect(lambda item,_: self.navigate(item.data(0,Qt.ItemDataRole.UserRole)))
         entries = [("Home",HOME,"user-home"),("Home folder",uri(str(Path.home())),"folder-home")]
@@ -360,10 +426,12 @@ class Window(QMainWindow):
         self.stack.addWidget(self.tile_scroll)
         right.addWidget(self.stack,1)
         self.details_only=False
+        self.sort_key="name"
+        self.sort_reverse=False
         self.status = QLabel("Ready",objectName="muted")
         right.addWidget(self.status)
         split.addWidget(surface)
-        split.setSizes([230,890])
+        split.setSizes([245,875])
         split.setStretchFactor(1,1)
         outer.addWidget(split,1)
         self.shortcuts = []
@@ -378,6 +446,46 @@ class Window(QMainWindow):
         self.network_timer=QTimer(self)
         self.network_timer.timeout.connect(self.auto_discover)
         self.network_timer.start(30000)
+        if self.custom_frame: QApplication.instance().installEventFilter(self)
+
+    def toggle_maximize(self):
+        if self.isMaximized(): self.showNormal()
+        else: self.showMaximized()
+
+    def changeEvent(self,event):
+        super().changeEvent(event)
+        if event.type()==QEvent.Type.WindowStateChange and getattr(self,"max_button",None):
+            self.max_button.setIcon(symbol("restore" if self.isMaximized() else "maximize",self.dark))
+
+    def eventFilter(self,watched,event):
+        if (self.custom_frame and event.type()==QEvent.Type.MouseButtonPress and
+            isinstance(watched,QWidget) and watched.window() is self and
+            event.button()==Qt.MouseButton.LeftButton and not self.isMaximized()):
+            point=self.mapFromGlobal(event.globalPosition().toPoint())
+            edge=None
+            if point.x()<5: edge=Qt.Edge.LeftEdge
+            elif point.x()>=self.width()-5: edge=Qt.Edge.RightEdge
+            if point.y()<5: edge=(edge|Qt.Edge.TopEdge) if edge else Qt.Edge.TopEdge
+            elif point.y()>=self.height()-5: edge=(edge|Qt.Edge.BottomEdge) if edge else Qt.Edge.BottomEdge
+            if edge and self.windowHandle() and self.windowHandle().startSystemResize(edge): return True
+        return super().eventFilter(watched,event)
+
+    def sort_menu(self):
+        menu=QMenu(self)
+        for label,key in (("Name","name"),("Date modified","date"),("Type","kind"),("Size","size_bytes")):
+            action=menu.addAction(label,lambda checked=False,k=key:self.set_sort(k,self.sort_reverse))
+            action.setCheckable(True)
+            action.setChecked(self.sort_key==key)
+        menu.addSeparator()
+        for label,reverse in (("Ascending",False),("Descending",True)):
+            action=menu.addAction(label,lambda checked=False,r=reverse:self.set_sort(self.sort_key,r))
+            action.setCheckable(True); action.setChecked(self.sort_reverse==reverse)
+        b=self.sender()
+        menu.exec(b.mapToGlobal(b.rect().bottomLeft()) if isinstance(b,QWidget) else self.mapToGlobal(self.rect().center()))
+
+    def set_sort(self,key,reverse):
+        self.sort_key=key; self.sort_reverse=reverse
+        self.filter_rows()
 
     def auto_discover(self):
         if self.current()==NET and not self.search.text() and self.pool.activeThreadCount()==0:
@@ -591,14 +699,19 @@ class Window(QMainWindow):
         term=self.search.text().casefold()
         self.table.clear()
         visible=[r for r in self.rows if term in r["name"].casefold()]
+        if self.current() not in (HOME,PC,NET):
+            key=self.sort_key
+            def sort_value(row):
+                return row.get("timestamp",0) if key=="date" else (row.get("size_bytes",0) if key=="size_bytes" else str(row.get(key,"")).casefold())
+            visible.sort(key=sort_value,reverse=self.sort_reverse)
+            visible.sort(key=lambda row:not row["directory"])
         if self.current() in (HOME,PC,NET) and not self.details_only:
             self.render_tiles(visible)
             self.status.setText(f"{len(visible)} items" + (" • F5 to refresh network discovery" if self.current()==NET else ""))
             return
         self.stack.setCurrentIndex(0)
         count=0
-        for row in self.rows:
-            if term not in row["name"].casefold(): continue
+        for row in visible:
             item=QTreeWidgetItem([row["name"],row.get("date",""),row.get("kind",""),row.get("size","")])
             item.setData(0,Qt.ItemDataRole.UserRole,row)
             item.setIcon(0,icon(row.get("icon","folder"),QStyle.StandardPixmap.SP_DirIcon if row["directory"] else QStyle.StandardPixmap.SP_FileIcon))
@@ -611,7 +724,7 @@ class Window(QMainWindow):
         layout=QVBoxLayout(page)
         layout.setContentsMargins(9,8,9,8)
         layout.setSpacing(10)
-        label=QLabel({HOME:"Quick access",PC:"Devices and drives",NET:"Discovered network locations"}[self.current()],objectName="groupTitle")
+        label=QLabel({HOME:"⌄  Quick access",PC:"⌄  Devices and drives",NET:"⌄  Discovered network locations"}[self.current()],objectName="sectionHeading")
         layout.addWidget(label)
         line=QFrame(objectName="rule")
         line.setFixedHeight(1)
@@ -619,17 +732,17 @@ class Window(QMainWindow):
         grid=QGridLayout()
         grid.setHorizontalSpacing(10); grid.setVerticalSpacing(8)
         grid.setAlignment(Qt.AlignmentFlag.AlignTop|Qt.AlignmentFlag.AlignLeft)
-        columns=max(1,min(5,max(1,self.stack.width()-22)//265))
+        columns=max(1,min(6,max(1,self.stack.width()-30)//270))
         for index,row in enumerate(rows):
             tile=QWidget(objectName="tile")
-            tile.setFixedSize(250,72)
+            tile.setFixedSize(258,82)
             t=QHBoxLayout(tile)
             t.setContentsMargins(5,4,6,4)
             t.setSpacing(8)
             b=QToolButton()
             b.setIcon(icon(row.get("icon","folder"),QStyle.StandardPixmap.SP_DirIcon))
-            b.setIconSize(QSize(52,52))
-            b.setFixedSize(62,62)
+            b.setIconSize(QSize(58,58))
+            b.setFixedSize(66,66)
             b.setToolTip(row["location"])
             b.clicked.connect(lambda checked=False,r=row:self.open_row(r))
             t.addWidget(b)
@@ -651,6 +764,29 @@ class Window(QMainWindow):
             grid.addWidget(tile,index//columns,index%columns)
         layout.addLayout(grid)
         if not rows: layout.addWidget(QLabel("No locations found. Refresh or enter a server address."))
+        if self.current()==HOME:
+            layout.addSpacing(18)
+            recent_title=QLabel("⌄  Recent",objectName="sectionHeading")
+            layout.addWidget(recent_title)
+            divider=QFrame(objectName="rule"); divider.setFixedHeight(1); layout.addWidget(divider)
+            recent=QTreeWidget()
+            recent.setHeaderLabels(["Name","Folder","Date modified","Size"])
+            recent.setRootIsDecorated(False)
+            recent.setIconSize(QSize(20,20))
+            recent.header().setSectionResizeMode(0,QHeaderView.ResizeMode.Stretch)
+            recent.header().setSectionResizeMode(1,QHeaderView.ResizeMode.Stretch)
+            for col in (2,3): recent.header().setSectionResizeMode(col,QHeaderView.ResizeMode.ResizeToContents)
+            found=[r for r in recent_files() if self.search.text().casefold() in r["name"].casefold()]
+            for row in found:
+                item=QTreeWidgetItem([row["name"],row["folder"],row["date"],row["size"]])
+                item.setIcon(0,icon("text-x-generic"))
+                item.setData(0,Qt.ItemDataRole.UserRole,row)
+                recent.addTopLevelItem(item)
+            recent.itemDoubleClicked.connect(lambda item,_:self.open_row(item.data(0,Qt.ItemDataRole.UserRole)))
+            recent.setMinimumHeight(min(440,40+32*len(found)))
+            recent.setMaximumHeight(min(440,40+32*len(found)))
+            layout.addWidget(recent)
+            if not found: layout.addWidget(QLabel("No recent local files in Ubuntu's recent-file history.",objectName="muted"))
         layout.addStretch()
         self.tile_scroll.setWidget(page)
         self.stack.setCurrentIndex(1)
@@ -706,6 +842,7 @@ class Window(QMainWindow):
         self.setStyleSheet(stylesheet(self.dark))
         for b,sym in self.symbols: b.setIcon(symbol(sym,self.dark))
         self.search_action.setIcon(symbol("search",self.dark))
+        if self.max_button: self.max_button.setIcon(symbol("restore" if self.isMaximized() else "maximize",self.dark))
         for i in range(self.tabs.count()):
             b=self.tabs.tabButton(i,QTabBar.ButtonPosition.RightSide)
             if b: b.setIcon(symbol("close",self.dark))
