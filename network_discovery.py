@@ -8,7 +8,6 @@ import subprocess
 import time
 import uuid
 import xml.etree.ElementTree as ET
-from urllib.parse import quote, urlsplit
 
 DISCOVERY="http://schemas.xmlsoap.org/ws/2005/04/discovery"
 ADDRESSING="http://schemas.xmlsoap.org/ws/2004/08/addressing"
@@ -40,7 +39,7 @@ def parse_probe_reply(packet,peer,ids):
     except ET.ParseError: return None
     if root.findtext(".//{"+ADDRESSING+"}RelatesTo") not in ids: return None
     if not root.findall(".//{"+DISCOVERY+"}ProbeMatch"): return None
-    if not any("Computer" in (e.text or "").split(":")[-1].split() for e in root.findall(".//{"+DISCOVERY+"}Types")):
+    if not any(t.rsplit(":",1)[-1]=="Computer" for e in root.findall(".//{"+DISCOVERY+"}Types") for t in (e.text or "").split()):
         return None
     location=smb_uri(peer)
     if not location: return None
