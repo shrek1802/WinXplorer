@@ -581,6 +581,8 @@ class Window(QMainWindow):
         self.side.setMinimumWidth(220)
         self.side.setMaximumWidth(320)
         self.side.itemClicked.connect(self.sidebar_clicked)
+        self.side.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.side.customContextMenuRequested.connect(self.sidebar_context)
         entries = [("Home",HOME,"user-home"),("Home folder",uri(str(Path.home())),"folder-home")]
         entries += [(name,uri(user_dir(key,name)),ico) for name,ico,key in FOLDERS]
         entries += [("This PC",PC,"computer"),("Network",NET,"network-workgroup"),("Recycle Bin",TRASH,"user-trash")]
@@ -715,6 +717,16 @@ class Window(QMainWindow):
             row=next((r for r in self.drive_rows if r["location"]==loc),None)
             if row: self.open_row(row)
         elif loc: self.navigate(loc)
+
+    def sidebar_context(self,point):
+        item=self.side.itemAt(point)
+        if not item: return
+        location=item.data(0,Qt.ItemDataRole.UserRole)
+        if not location: return
+        row=next((r for r in self.drive_rows if r["location"]==location),None)
+        if row is None:
+            row=dict(name=item.text(0),location=location,directory=True,kind="Stored locally" if location.startswith("file://") else "Location")
+        self.show_context(self.side.viewport().mapToGlobal(point),row)
 
     def mount_drive(self,row):
         if not row.get("can_mount"):
@@ -1366,6 +1378,9 @@ class Window(QMainWindow):
         self.show_context(widget.viewport().mapToGlobal(point),row)
 
     def show_context(self,position,row=None,classic=False):
+        self.build_context(position,row,classic).run(position)
+
+    def build_context(self,position,row=None,classic=False):
         current=self.current()
         location=row["location"] if row else current
         local=bool(location.startswith("file://"))
@@ -1391,7 +1406,7 @@ class Window(QMainWindow):
             menu.addSeparator()
         if row:
             menu.entry("Open",lambda:self.open_row(row),"open")
-            if folder and not location.startswith("winxplorer:"):
+            if folder and (location in (HOME,PC,NET,TRASH) or not location.startswith("winxplorer:")):
                 menu.entry("Open in new tab",lambda:self.add_tab(location),"new")
                 menu.entry("Open in new window",lambda:subprocess.Popen([sys.executable,os.path.abspath(__file__),"--location",location],start_new_session=True),"open")
             if local and not folder: menu.entry("Open with…",lambda:self.open_with(row),"open")
@@ -1416,7 +1431,7 @@ class Window(QMainWindow):
         if not classic:
             menu.addSeparator()
             menu.entry("Show more options",lambda:self.show_context(position,row,True),"more")
-        menu.run(position)
+        return menu
 
     def toggle_details(self):
         if self.current() in (HOME,PC,NET):
@@ -1458,7 +1473,16 @@ def main():
                 window.navigate(PC)
                 window.grab().save("winxplorer-this-pc.png")
                 window.navigate(HOME)
-                print("WinXplorer smoke test: home and drive views constructed")
+                app.processEvents()
+                pos=window.mapToGlobal(window.rect().center())
+                row=dict(name="Example folder",location=uri(str(Path.home())),directory=True,kind="File folder")
+                menu=window.build_context(pos,row)
+                menu.popup(pos)
+                app.processEvents()
+                if not menu.grab().save("winxplorer-context-menu.png"):
+                    raise RuntimeError("Could not capture context menu")
+                menu.close(); menu.deleteLater()
+                print("WinXplorer smoke test: home, drive views and context menu constructed")
                 app.exit(0)
             except Exception as e:
                 print(f"WinXplorer smoke test failed: {e}",file=sys.stderr)
