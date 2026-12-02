@@ -11,7 +11,7 @@ import gi
 gi.require_version("Gio", "2.0")
 from gi.repository import Gio, GLib
 from PyQt6.QtCore import Qt, QThreadPool, QRunnable, QObject, pyqtSignal, QUrl, QStorageInfo, QTimer, QSize, QRectF, QPointF, QEvent
-from PyQt6.QtGui import QIcon, QDesktopServices, QKeySequence, QShortcut, QFont, QPixmap, QPainter, QColor, QPen, QPainterPath, QLinearGradient, QPolygonF
+from PyQt6.QtGui import QIcon, QDesktopServices, QKeySequence, QShortcut, QFont, QPixmap, QPainter, QColor, QPen, QPainterPath, QLinearGradient, QPolygonF, QBrush
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
     QHBoxLayout, QLabel, QToolButton, QPushButton, QLineEdit, QTabBar, QTreeWidget,
     QTreeWidgetItem, QSplitter, QProgressBar, QMenu, QMessageBox, QHeaderView,
@@ -62,7 +62,7 @@ def icon(name, fallback=QStyle.StandardPixmap.SP_FileIcon):
     p=QPainter(canvas); p.setRenderHint(QPainter.RenderHint.Antialiasing); p.scale(1.5,1.5)
     p.setPen(Qt.PenStyle.NoPen)
     def gradient(y,h,colors):
-        g=QLinearGradient(0,y,0,y+h); g.setColorAt(0,QColor(colors[0])); g.setColorAt(1,QColor(colors[1])); return g
+        g=QLinearGradient(0,y,0,y+h); g.setColorAt(0,QColor(colors[0])); g.setColorAt(1,QColor(colors[1])); return QBrush(g)
     def poly(points,color):
         p.setBrush(QColor(color)); p.drawPolygon(QPolygonF([QPointF(x,y) for x,y in points]))
     def line(x,y,a,b): p.drawLine(QPointF(x,y),QPointF(a,b))
@@ -177,6 +177,16 @@ def symbol(name, dark=True):
     elif name=="maximize": p.drawRect(QRectF(5,5,14,14))
     elif name=="restore": p.drawRect(QRectF(4,8,12,12)); line(8,4,20,4); line(20,4,20,16)
     elif name=="search": p.drawEllipse(QRectF(3,3,12,12)); line(14,14,21,21)
+    elif name=="cut":
+        p.setPen(QPen(QColor("#71b9dc"),1.5)); p.drawEllipse(QRectF(3,15,6,6)); p.drawEllipse(QRectF(15,15,6,6)); line(7,15,19,3); line(17,15,5,3)
+    elif name=="paste":
+        p.drawRoundedRect(QRectF(5,5,14,16),2,2); p.drawRoundedRect(QRectF(8,2,8,5),2,2)
+    elif name=="rename":
+        p.drawRoundedRect(QRectF(3,6,18,12),2,2); line(12,4,12,20); line(9,4,15,4); line(9,20,15,20)
+    elif name=="trash":
+        p.drawRoundedRect(QRectF(6,7,12,14),2,2); line(4,5,20,5); line(9,3,15,3); line(10,10,10,17); line(14,10,14,17)
+    elif name=="share":
+        p.drawRoundedRect(QRectF(3,9,15,12),2,2); line(11,11,21,3); line(14,3,21,3); line(21,3,21,10)
     elif name=="copy":
         p.drawRoundedRect(QRectF(8,7,12,14),2,2); line(4,16,4,3); line(4,3,15,3)
     elif name=="new":
@@ -298,6 +308,7 @@ class Window(QMainWindow):
         self.setMinimumSize(760, 460)
         self.dark = True
         self.home_mode="Recent"
+        self.clipboard_file=None
         self.favorites_path=Path(os.environ.get("XDG_CONFIG_HOME",str(Path.home()/".config")))/"winxplorer"/"favorites.json"
         try: self.favorites=set(json.loads(self.favorites_path.read_text()))
         except (OSError,ValueError,TypeError): self.favorites=set()
@@ -385,9 +396,13 @@ class Window(QMainWindow):
         command.setSpacing(5)
         self.new_button=self.tool("new",self.new_folder,"New folder","New")
         command.addWidget(self.new_button)
-        for sym, cb, tip in [("open",self.open_selected,"Open"),("copy",self.copy_path,"Copy path"),
-                              ("properties",self.properties,"Properties"),("network",self.connect_server,"Connect to server")]:
-            command.addWidget(self.tool(sym,cb,tip))
+        self.file_buttons={}
+        for sym,cb,tip in [("cut",lambda:self.stage_file(True),"Cut"),("copy",lambda:self.stage_file(False),"Copy"),
+                           ("paste",self.paste_file,"Paste"),("rename",self.rename_file,"Rename"),
+                           ("share",self.copy_path,"Copy location"),("trash",self.trash_file,"Move to Recycle Bin")]:
+            button=self.tool(sym,cb,tip)
+            command.addWidget(button); self.file_buttons[sym]=button
+        divider=QFrame(); divider.setFrameShape(QFrame.Shape.VLine); divider.setFixedHeight(28); command.addWidget(divider)
         command.addWidget(self.tool("sort",self.sort_menu,"Sort files","Sort"))
         command.addWidget(self.tool("view",self.toggle_details,"Change view","View"))
         command.addWidget(self.tool("more",self.more_menu,"More options"))
@@ -452,6 +467,7 @@ class Window(QMainWindow):
         self.table.header().setStretchLastSection(True)
         for idx,width in enumerate((330,180,150,120)): self.table.setColumnWidth(idx,width)
         self.table.itemDoubleClicked.connect(lambda item,_: self.open_item(item))
+        self.table.itemSelectionChanged.connect(self.update_commands)
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self.context_menu)
         self.stack=QStackedWidget()
@@ -577,6 +593,9 @@ class Window(QMainWindow):
                 self.crumb_layout.addWidget(marker)
             b=QToolButton()
             b.setText(name)
+            if idx==0:
+                b.setIcon(icon({HOME:"user-home",PC:"computer",NET:"network-workgroup",TRASH:"user-trash"}.get(loc,"folder")))
+                b.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
             b.setToolTip(location)
             b.clicked.connect(lambda checked=False,target=location:self.navigate(target))
             self.crumb_layout.addWidget(b)
@@ -685,6 +704,7 @@ class Window(QMainWindow):
         hist,pos=self.tabs_data[self.tabs.currentIndex()]
         self.back.setEnabled(pos>0); self.forward.setEnabled(pos<len(hist)-1)
         self.tabs.setTabText(self.tabs.currentIndex(),title_for(loc))
+        self.tabs.setTabIcon(self.tabs.currentIndex(),icon({HOME:"user-home",PC:"computer",NET:"network-workgroup",TRASH:"user-trash"}.get(loc,"folder")))
         self.heading.setText(title_for(loc))
         display=title_for(loc) if loc in (HOME,PC,NET,TRASH) else Gio.File.new_for_uri(loc).get_parse_name()
         self.address.setText(display)
@@ -701,6 +721,7 @@ class Window(QMainWindow):
         self.search.clear()
         self.stack.setCurrentIndex(0)
         self.table.clear()
+        self.update_commands()
         self.status.setText("Loading…")
         if loc==HOME:
             rows=[dict(name=name,location=uri(user_dir(key,name)),directory=True,kind="Stored locally",icon=ico) for name,ico,key in FOLDERS]
@@ -848,6 +869,7 @@ class Window(QMainWindow):
                 item.setIcon(0,QIcon(thumb) if not thumb.isNull() else icon("folder" if row["directory"] else "text-x-generic"))
                 item.setData(0,Qt.ItemDataRole.UserRole,row); recent.addTopLevelItem(item)
             recent.itemDoubleClicked.connect(lambda item,_:self.open_row(item.data(0,Qt.ItemDataRole.UserRole)))
+            recent.itemSelectionChanged.connect(self.update_commands)
             recent.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
             recent.customContextMenuRequested.connect(lambda point,w=recent:self.recent_menu(w,point))
             recent.setMinimumHeight(min(500,40+46*len(found)))
@@ -858,11 +880,55 @@ class Window(QMainWindow):
         if self.current()!=HOME: layout.addStretch()
         self.tile_scroll.setWidget(page)
         self.stack.setCurrentIndex(1)
+        self.update_commands()
 
     def open_row(self,row):
         if row["directory"]: self.navigate(row["location"])
         elif not QDesktopServices.openUrl(QUrl(row["location"])):
             QMessageBox.warning(self,"Open","No application could open this file.")
+
+    def update_commands(self):
+        if not hasattr(self,"stack") or not hasattr(self,"recent_table"): return
+        row=self.selected()
+        local=bool(row and row["location"].startswith("file://"))
+        folder=bool(local and row["directory"])
+        for key in ("cut","copy","rename","trash"):
+            self.file_buttons[key].setEnabled(local and (key not in ("cut","copy") or not folder))
+        self.file_buttons["share"].setEnabled(bool(row))
+        self.file_buttons["paste"].setEnabled(bool(self.clipboard_file and self.current().startswith("file://")))
+
+    def stage_file(self,move):
+        row=self.selected()
+        if row and not row["directory"] and row["location"].startswith("file://"):
+            self.clipboard_file=(row["location"],move); self.update_commands()
+
+    def paste_file(self):
+        if not self.clipboard_file or not self.current().startswith("file://"): return
+        source_uri,move=self.clipboard_file
+        source=Gio.File.new_for_uri(source_uri)
+        target=Gio.File.new_for_uri(self.current()).get_child(source.get_basename())
+        if source.equal(target): return
+        try:
+            if move: source.move(target,Gio.FileCopyFlags.NONE,None,None,None); self.clipboard_file=None
+            else: source.copy(target,Gio.FileCopyFlags.NONE,None,None,None)
+            self.refresh()
+        except GLib.Error as e: QMessageBox.warning(self,"File transfer",str(e))
+
+    def rename_file(self):
+        row=self.selected()
+        if not row or not row["location"].startswith("file://"): return
+        f=Gio.File.new_for_uri(row["location"])
+        name,ok=QInputDialog.getText(self,"Rename","New name:",text=f.get_basename())
+        if not ok or not name or name in (".","..") or "/" in name: return
+        try: f.set_display_name(name,None); self.refresh()
+        except GLib.Error as e: QMessageBox.warning(self,"Rename",str(e))
+
+    def trash_file(self):
+        row=self.selected()
+        if not row or not row["location"].startswith("file://"): return
+        if QMessageBox.question(self,"Move to Recycle Bin",f'Move {row["name"]} to the Recycle Bin?')!=QMessageBox.StandardButton.Yes: return
+        try: Gio.File.new_for_uri(row["location"]).trash(None); self.refresh()
+        except GLib.Error as e: QMessageBox.warning(self,"Recycle Bin",str(e))
 
     def set_home_mode(self,mode):
         self.home_mode=mode
