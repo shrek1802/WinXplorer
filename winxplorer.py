@@ -8,12 +8,12 @@ from urllib.parse import urlparse
 import gi
 gi.require_version("Gio", "2.0")
 from gi.repository import Gio, GLib
-from PyQt6.QtCore import Qt, QThreadPool, QRunnable, QObject, pyqtSignal, QUrl, QStorageInfo, QTimer, QSize, QRectF
-from PyQt6.QtGui import QIcon, QDesktopServices, QKeySequence, QShortcut, QFont, QPixmap, QPainter, QColor, QPen
+from PyQt6.QtCore import Qt, QThreadPool, QRunnable, QObject, pyqtSignal, QUrl, QStorageInfo, QTimer, QSize, QRectF, QPointF
+from PyQt6.QtGui import QIcon, QDesktopServices, QKeySequence, QShortcut, QFont, QPixmap, QPainter, QColor, QPen, QPainterPath
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
     QHBoxLayout, QLabel, QToolButton, QPushButton, QLineEdit, QTabBar, QTreeWidget,
     QTreeWidgetItem, QSplitter, QProgressBar, QMenu, QMessageBox, QHeaderView,
-    QStyle, QFrame, QScrollArea, QStackedWidget, QGridLayout)
+    QStyle, QFrame, QScrollArea, QStackedWidget, QGridLayout, QInputDialog, QSizePolicy)
 
 HOME = "winxplorer:home"
 PC = "winxplorer:pc"
@@ -113,33 +113,83 @@ class Scan(QRunnable):
         except Exception as e:
             self.signal.ready.emit(self.token, [], str(e))
 
+def symbol(name, dark=True):
+    pix=QPixmap(48,48)
+    pix.fill(Qt.GlobalColor.transparent)
+    p=QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.scale(2,2)
+    pen=QPen(QColor("#e0e0e0" if dark else "#343434"),1.5)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    def line(x,y,a,b): p.drawLine(QPointF(x,y),QPointF(a,b))
+    if name in ("back","forward","up","chevron"):
+        if name=="back": line(4,12,20,12); line(4,12,11,5); line(4,12,11,19)
+        elif name=="forward": line(4,12,20,12); line(20,12,13,5); line(20,12,13,19)
+        elif name=="up": line(12,20,12,4); line(12,4,5,11); line(12,4,19,11)
+        else: line(9,6,15,12); line(15,12,9,18)
+    elif name=="refresh":
+        p.drawArc(QRectF(4,4,16,16),40*16,300*16); line(19,3,19,10); line(19,10,12,10)
+    elif name=="plus": line(5,12,19,12); line(12,5,12,19)
+    elif name=="close": line(7,7,17,17); line(17,7,7,17)
+    elif name=="search": p.drawEllipse(QRectF(3,3,12,12)); line(14,14,21,21)
+    elif name=="copy":
+        p.drawRoundedRect(QRectF(8,7,12,14),2,2); line(4,16,4,3); line(4,3,15,3)
+    elif name=="new":
+        p.drawRoundedRect(QRectF(4,4,16,16),3,3); line(8,12,16,12); line(12,8,12,16)
+    elif name=="properties":
+        p.drawEllipse(QRectF(3,3,18,18)); line(12,11,12,17); p.drawPoint(QPointF(12,7))
+    elif name=="sort":
+        for y,w in ((6,17),(12,12),(18,7)): line(4,y,w+4,y)
+    elif name=="view":
+        for y in (6,12,18):
+            p.drawPoint(QPointF(4,y)); line(8,y,20,y)
+    elif name=="open":
+        p.drawRoundedRect(QRectF(3,5,14,15),2,2); line(10,12,21,12); line(17,8,21,12); line(17,16,21,12)
+    elif name=="network":
+        p.drawRoundedRect(QRectF(3,3,18,12),2,2); line(12,15,12,20); line(7,20,17,20)
+    elif name=="more":
+        for x in (5,12,19): p.drawEllipse(QRectF(x-0.8,11.2,1.6,1.6))
+    p.end()
+    return QIcon(pix)
+
 def stylesheet(dark):
-    bg, panel, field, hover, selected, fg, muted, border = (
-        ("#202020","#191919","#303030","#353535","#414b59","#f2f2f2","#bcbcbc","#3a3a3a") if dark else
-        ("#f3f3f3","#ffffff","#ffffff","#e8eef6","#cce1f9","#202020","#5c5c5c","#dddddd"))
+    bg, panel, field, hover, selected, fg, muted, border, accent = (
+        ("#202020","#191919","#2b2b2b","#353535","#3d4651","#f5f5f5","#b7b7b7","#343434","#a5d1ff") if dark else
+        ("#f3f3f3","#ffffff","#ffffff","#e8eef6","#cce1f9","#202020","#606060","#dcdcdc","#145da0"))
     return f"""
-    QWidget {{ background: {bg}; color: {fg}; font-size: 13px; }}
-    QMainWindow {{ background: {bg}; }}
-    QWidget#surface, QTreeWidget {{ background: {panel}; }}
-    QTabBar::tab {{ background: {bg}; min-width: 146px; padding: 10px 14px; border: 0; margin-right: 2px; }}
+    QWidget {{ color: {fg}; font-size: 14px; }}
+    QMainWindow, QWidget#shell, QWidget#tabStrip, QWidget#navBar {{ background: {bg}; }}
+    QWidget#surface, QWidget#sidePanel, QWidget#tilePage, QTreeWidget, QScrollArea {{ background: {panel}; }}
+    QWidget#commandBar {{ background: {bg}; border-top: 1px solid {border}; border-bottom: 1px solid {border}; }}
+    QTabBar::tab {{ background: {bg}; width: 178px; height: 36px; padding: 0 10px; border: 0; margin-right: 2px; }}
     QTabBar::tab:selected {{ background: {field}; border-top-left-radius: 7px; border-top-right-radius: 7px; }}
     QTabBar::tab:hover {{ background: {hover}; }}
-    QLineEdit {{ background: {field}; border: 1px solid {border}; padding: 7px 10px; border-radius: 5px; selection-background-color: #2679cb; }}
-    QPushButton, QToolButton {{ background: transparent; border: 0; border-radius: 4px; padding: 6px 10px; }}
+    QLineEdit, QWidget#addressShell {{ background: {field}; border: 1px solid {border}; border-radius: 6px; }}
+    QLineEdit {{ padding: 6px 10px; selection-background-color: #2679cb; min-height: 24px; }}
+    QWidget#addressShell QLineEdit {{ border: 0; background: transparent; }}
+    QWidget#crumbs {{ background: transparent; }}
+    QPushButton, QToolButton {{ background: transparent; border: 1px solid transparent; border-radius: 5px; padding: 5px 8px; }}
     QPushButton:hover, QToolButton:hover {{ background: {hover}; }}
     QPushButton:disabled, QToolButton:disabled {{ color: {muted}; }}
-    QTreeWidget {{ border: 0; outline: 0; alternate-background-color: {panel}; }}
-    QTreeWidget::item {{ padding: 4px 6px; border: 1px solid transparent; }}
+    QToolButton#navButton {{ padding: 3px; }}
+    QTreeWidget {{ border: 0; outline: 0; }}
+    QTreeWidget::item {{ height: 28px; padding: 1px 6px; border: 1px solid transparent; }}
     QTreeWidget::item:hover {{ background: {hover}; }}
-    QTreeWidget::item:selected {{ background: {selected}; color: {fg}; border-color: #54769b; }}
-    QHeaderView::section {{ background: {panel}; color: {muted}; border: 0; border-right: 1px solid {border}; padding: 7px; }}
+    QTreeWidget::item:selected {{ background: {selected}; color: {fg}; border-color: #607080; }}
+    QTreeWidget#sidebar::item {{ height: 34px; padding-left: 8px; border-radius: 4px; }}
+    QHeaderView::section {{ background: {panel}; color: {muted}; border: 0; border-right: 1px solid {border}; padding: 8px; }}
     QSplitter::handle {{ background: {border}; width: 1px; }}
-    QLabel#muted {{ color: {muted}; }}
-    QLabel#heading {{ font-size: 17px; font-weight: 600; }}
+    QLabel#muted {{ color: {muted}; font-size: 13px; background: transparent; }}
+    QLabel#groupTitle {{ font-size: 15px; font-weight: 600; color: {accent}; }}
+    QWidget#tile {{ background: transparent; border-radius: 5px; }}
+    QWidget#tile:hover {{ background: {hover}; }}
+    QFrame#rule {{ background: {border}; border: 0; max-height: 1px; }}
     QMenu {{ background: {field}; border: 1px solid {border}; padding: 5px; }}
     QMenu::item {{ padding: 7px 22px; }}
     QMenu::item:selected {{ background: {hover}; }}
-    QProgressBar {{ background: {border}; border: 0; height: 6px; text-align: center; }}
+    QProgressBar {{ background: {border}; border: 0; height: 7px; }}
     QProgressBar::chunk {{ background: #2588de; }}
     """
 
@@ -157,52 +207,84 @@ class Window(QMainWindow):
         self.signal.ready.connect(self.render_result)
         self.pool = QThreadPool.globalInstance()
         self.rows = []
-        self.root = QWidget()
+        self.root = QWidget(objectName="shell")
         self.setCentralWidget(self.root)
         outer = QVBoxLayout(self.root)
         outer.setContentsMargins(0,0,0,0)
         outer.setSpacing(0)
-        tabrow = QHBoxLayout()
+        self.symbols=[]
+        tabstrip=QWidget(objectName="tabStrip")
+        tabrow = QHBoxLayout(tabstrip)
         tabrow.setContentsMargins(8,5,8,0)
+        tabrow.setSpacing(3)
         self.tabs = QTabBar()
         self.tabs.setExpanding(False)
-        self.tabs.setTabsClosable(True)
+        self.tabs.setTabsClosable(False)
+        self.tabs.setIconSize(QSize(19,19))
         self.tabs.currentChanged.connect(self.switch_tab)
         self.tabs.tabCloseRequested.connect(self.close_tab)
         tabrow.addWidget(self.tabs)
-        tabrow.addWidget(self.button("+", lambda: self.add_tab(HOME), "New tab"))
+        tabrow.addWidget(self.tool("plus", lambda: self.add_tab(HOME), "New tab"))
         tabrow.addStretch()
-        outer.addLayout(tabrow)
-        nav = QHBoxLayout()
+        outer.addWidget(tabstrip)
+        navbox=QWidget(objectName="navBar")
+        nav = QHBoxLayout(navbox)
         nav.setContentsMargins(8,8,8,8)
-        self.back = self.button("←", lambda: self.go(-1), "Back")
-        self.forward = self.button("→", lambda: self.go(1), "Forward")
+        self.back = self.tool("back", lambda: self.go(-1), "Back")
+        self.forward = self.tool("forward", lambda: self.go(1), "Forward")
         nav.addWidget(self.back); nav.addWidget(self.forward)
-        nav.addWidget(self.button("↑", self.up, "Up"))
-        nav.addWidget(self.button("↻", self.refresh, "Refresh"))
+        nav.addWidget(self.tool("up", self.up, "Up"))
+        nav.addWidget(self.tool("refresh", self.refresh, "Refresh"))
         self.address = QLineEdit()
         self.address.setPlaceholderText("Enter a path or smb://server/share")
         self.address.returnPressed.connect(self.enter_address)
-        nav.addWidget(self.address, 4)
+        self.address_shell=QWidget(objectName="addressShell")
+        address_layout=QHBoxLayout(self.address_shell)
+        address_layout.setContentsMargins(4,0,4,0)
+        address_layout.setSpacing(0)
+        self.address_stack=QStackedWidget()
+        self.crumbs=QWidget(objectName="crumbs")
+        self.crumb_layout=QHBoxLayout(self.crumbs)
+        self.crumb_layout.setContentsMargins(0,0,0,0)
+        self.crumb_layout.setSpacing(1)
+        self.address_stack.addWidget(self.crumbs)
+        self.address_stack.addWidget(self.address)
+        address_layout.addWidget(self.address_stack,1)
+        edit=self.tool("chevron",self.edit_address,"Edit address")
+        address_layout.addWidget(edit)
+        self.address_shell.setFixedHeight(38)
+        nav.addWidget(self.address_shell,1)
         self.search = QLineEdit()
         self.search.setPlaceholderText("Search current folder")
         self.search.textChanged.connect(self.filter_rows)
-        nav.addWidget(self.search, 2)
-        outer.addLayout(nav)
-        command = QHBoxLayout()
-        command.setContentsMargins(10,2,10,6)
-        for name, cb in [("Open",self.open_selected),("Copy path",self.copy_path),
-                         ("Properties",self.properties),("Connect to server",self.connect_server),
-                         ("View",self.toggle_details),("Light / Dark",self.toggle_theme)]:
-            command.addWidget(self.button(name,cb))
+        self.search_action=self.search.addAction(symbol("search",self.dark),QLineEdit.ActionPosition.LeadingPosition)
+        self.search.setFixedHeight(38)
+        self.search.setMinimumWidth(160)
+        self.search.setMaximumWidth(310)
+        nav.addWidget(self.search,0)
+        outer.addWidget(navbox)
+        commandbox=QWidget(objectName="commandBar")
+        commandbox.setFixedHeight(48)
+        command = QHBoxLayout(commandbox)
+        command.setContentsMargins(10,3,10,3)
+        command.setSpacing(5)
+        self.new_button=self.tool("new",self.new_folder,"New folder","New")
+        command.addWidget(self.new_button)
+        for sym, cb, tip in [("open",self.open_selected,"Open"),("copy",self.copy_path,"Copy path"),
+                              ("properties",self.properties,"Properties"),("network",self.connect_server,"Connect to server")]:
+            command.addWidget(self.tool(sym,cb,tip))
         command.addStretch()
-        outer.addLayout(command)
+        command.addWidget(self.tool("view",self.toggle_details,"Change view","View"))
+        command.addWidget(self.tool("more",self.more_menu,"More options"))
+        outer.addWidget(commandbox)
         split = QSplitter(Qt.Orientation.Horizontal)
         self.side = QTreeWidget()
         self.side.setHeaderHidden(True)
         self.side.setRootIsDecorated(False)
         self.side.setIndentation(0)
-        self.side.setMinimumWidth(172)
+        self.side.setObjectName("sidebar")
+        self.side.setIconSize(QSize(22,22))
+        self.side.setMinimumWidth(190)
         self.side.setMaximumWidth(320)
         self.side.itemClicked.connect(lambda item,_: self.navigate(item.data(0,Qt.ItemDataRole.UserRole)))
         entries = [("Home",HOME,"user-home"),("Home folder",uri(str(Path.home())),"folder-home")]
@@ -213,20 +295,31 @@ class Window(QMainWindow):
             item.setIcon(0,icon(ico,QStyle.StandardPixmap.SP_DirIcon))
             item.setData(0,Qt.ItemDataRole.UserRole,loc)
             self.side.addTopLevelItem(item)
-        split.addWidget(self.side)
+            if name in ("Home folder","Videos"):
+                spacer=QTreeWidgetItem(["────────────────"])
+                spacer.setFlags(Qt.ItemFlag.NoItemFlags)
+                spacer.setForeground(0,QColor("#555555"))
+                self.side.addTopLevelItem(spacer)
+        sidepanel=QWidget(objectName="sidePanel")
+        side_layout=QVBoxLayout(sidepanel)
+        side_layout.setContentsMargins(8,8,8,0)
+        side_layout.addWidget(self.side)
+        split.addWidget(sidepanel)
         surface = QWidget(objectName="surface")
         right = QVBoxLayout(surface)
-        right.setContentsMargins(16,12,16,6)
-        self.heading = QLabel("Home",objectName="heading")
-        right.addWidget(self.heading)
+        right.setContentsMargins(12,8,12,4)
+        right.setSpacing(5)
+        self.heading = QLabel("Home",objectName="groupTitle")
+        self.heading.hide()
         self.table = QTreeWidget()
         self.table.setHeaderLabels(["Name","Date modified","Type","Size"])
         self.table.setRootIsDecorated(False)
         self.table.setIndentation(0)
         self.table.setUniformRowHeights(True)
         self.table.setIconSize(QSize(20,20))
-        self.table.header().setSectionResizeMode(0,QHeaderView.ResizeMode.Stretch)
-        for idx in (1,2,3): self.table.header().setSectionResizeMode(idx,QHeaderView.ResizeMode.ResizeToContents)
+        self.table.header().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        self.table.header().setStretchLastSection(True)
+        for idx,width in enumerate((330,180,150,120)): self.table.setColumnWidth(idx,width)
         self.table.itemDoubleClicked.connect(lambda item,_: self.open_item(item))
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self.context_menu)
@@ -241,12 +334,12 @@ class Window(QMainWindow):
         self.status = QLabel("Ready",objectName="muted")
         right.addWidget(self.status)
         split.addWidget(surface)
-        split.setSizes([210,910])
+        split.setSizes([230,890])
         split.setStretchFactor(1,1)
         outer.addWidget(split,1)
         self.shortcuts = []
         for key, cb in [("Ctrl+T",lambda:self.add_tab(self.current())),("Ctrl+W",lambda:self.close_tab(self.tabs.currentIndex())),
-                        ("Ctrl+L",self.address.setFocus),("F5",self.refresh),
+                        ("Ctrl+L",self.edit_address),("F5",self.refresh),
                         ("Alt+Left",lambda:self.go(-1)),("Alt+Right",lambda:self.go(1)),("Alt+Up",self.up),
                         ("Ctrl+Return",self.open_selected)]:
             shortcut=QShortcut(QKeySequence(key),self)
@@ -267,6 +360,77 @@ class Window(QMainWindow):
         b.clicked.connect(callback)
         return b
 
+    def tool(self,sym,callback,tip,text=None):
+        b=QToolButton(objectName="navButton")
+        b.setIcon(symbol(sym,self.dark))
+        b.setIconSize(QSize(20,20))
+        b.setToolTip(tip)
+        b.setAccessibleName(tip)
+        b.setFixedHeight(34)
+        if text:
+            b.setText(text)
+            b.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        else:
+            b.setFixedWidth(36)
+        b.clicked.connect(callback)
+        self.symbols.append((b,sym))
+        return b
+
+    def edit_address(self):
+        self.address_stack.setCurrentIndex(1)
+        self.address.setFocus()
+        self.address.selectAll()
+
+    def update_crumbs(self,loc):
+        while self.crumb_layout.count():
+            child=self.crumb_layout.takeAt(0)
+            if child.widget(): child.widget().deleteLater()
+        if loc in (HOME,PC,NET,TRASH):
+            chain=[(title_for(loc),loc)]
+        else:
+            f=Gio.File.new_for_uri(loc)
+            chain=[]
+            for _ in range(24):
+                chain.insert(0,(f.get_basename() or f.get_parse_name(),f.get_uri()))
+                parent=f.get_parent()
+                if parent is None or parent.equal(f): break
+                f=parent
+            if len(chain)>4: chain=chain[:1]+[("…",chain[-4][1])]+chain[-3:]
+        for idx,(name,location) in enumerate(chain):
+            if idx:
+                marker=QLabel("›")
+                marker.setObjectName("muted")
+                self.crumb_layout.addWidget(marker)
+            b=QToolButton()
+            b.setText(name)
+            b.setToolTip(location)
+            b.clicked.connect(lambda checked=False,target=location:self.navigate(target))
+            self.crumb_layout.addWidget(b)
+        self.crumb_layout.addStretch()
+        self.address_stack.setCurrentIndex(0)
+
+    def more_menu(self):
+        menu=QMenu(self)
+        menu.addAction("Light mode" if self.dark else "Dark mode",self.toggle_theme)
+        menu.addAction("Connect to server",self.connect_server)
+        menu.addAction("Copy path",self.copy_path)
+        menu.addAction("Properties",self.properties)
+        menu.exec(self.mapToGlobal(self.rect().topRight())+__import__("PyQt6.QtCore",fromlist=["QPoint"]).QPoint(-200,120))
+
+    def new_folder(self):
+        if not self.current().startswith("file://"): return
+        name,ok=QInputDialog.getText(self,"New folder","Folder name:",text="New folder")
+        if not ok: return
+        name=name.strip()
+        if not name or name in (".","..") or "/" in name:
+            QMessageBox.warning(self,"New folder","Enter a valid folder name.")
+            return
+        try:
+            Gio.File.new_for_uri(self.current()).get_child(name).make_directory(None)
+            self.refresh()
+        except GLib.Error as e:
+            QMessageBox.warning(self,"New folder",str(e))
+
     def current(self):
         i=self.tabs.currentIndex()
         if i < 0: return HOME
@@ -276,10 +440,23 @@ class Window(QMainWindow):
     def add_tab(self,location):
         self.tabs.blockSignals(True)
         self.tabs_data.append(([location],0))
-        idx=self.tabs.addTab(title_for(location))
+        idx=self.tabs.addTab(icon("folder"),title_for(location))
+        close=QToolButton()
+        close.setIcon(symbol("close",self.dark))
+        close.setIconSize(QSize(15,15))
+        close.setFixedSize(22,22)
+        close.setToolTip("Close tab")
+        close.clicked.connect(lambda checked=False,b=close:self.close_button(b))
+        self.tabs.setTabButton(idx,QTabBar.ButtonPosition.RightSide,close)
         self.tabs.setCurrentIndex(idx)
         self.tabs.blockSignals(False)
         self.refresh()
+
+    def close_button(self,b):
+        for i in range(self.tabs.count()):
+            if self.tabs.tabButton(i,QTabBar.ButtonPosition.RightSide) is b:
+                self.close_tab(i)
+                return
 
     def close_tab(self,idx):
         if idx<0 or self.tabs.count()==1: return
@@ -335,6 +512,15 @@ class Window(QMainWindow):
         self.heading.setText(title_for(loc))
         display=title_for(loc) if loc in (HOME,PC,NET,TRASH) else Gio.File.new_for_uri(loc).get_parse_name()
         self.address.setText(display)
+        self.update_crumbs(loc)
+        self.new_button.setEnabled(loc.startswith("file://"))
+        self.search.setPlaceholderText("Search "+title_for(loc))
+        self.side.clearSelection()
+        for n in range(self.side.topLevelItemCount()):
+            item=self.side.topLevelItem(n)
+            if item.data(0,Qt.ItemDataRole.UserRole)==loc:
+                item.setSelected(True)
+                break
         self.search.clear()
         self.rows=[]
         self.stack.setCurrentIndex(0)
@@ -390,30 +576,38 @@ class Window(QMainWindow):
         self.status.setText(f"{count} items" + (" • Refresh to discover network devices" if self.current()==NET else ""))
 
     def render_tiles(self,rows):
-        page=QWidget(objectName="surface")
+        page=QWidget(objectName="tilePage")
         layout=QVBoxLayout(page)
-        layout.setContentsMargins(4,8,4,8)
-        layout.setSpacing(12)
-        label=QLabel({HOME:"Quick access",PC:"Devices and drives",NET:"Discovered network locations"}[self.current()],objectName="heading")
+        layout.setContentsMargins(9,8,9,8)
+        layout.setSpacing(10)
+        label=QLabel({HOME:"Quick access",PC:"Devices and drives",NET:"Discovered network locations"}[self.current()],objectName="groupTitle")
         layout.addWidget(label)
-        line=QFrame()
-        line.setFrameShape(QFrame.Shape.HLine)
+        line=QFrame(objectName="rule")
+        line.setFixedHeight(1)
         layout.addWidget(line)
         grid=QGridLayout()
-        grid.setHorizontalSpacing(12); grid.setVerticalSpacing(12)
+        grid.setHorizontalSpacing(10); grid.setVerticalSpacing(8)
+        grid.setAlignment(Qt.AlignmentFlag.AlignTop|Qt.AlignmentFlag.AlignLeft)
+        columns=max(1,min(5,max(1,self.stack.width()-22)//265))
         for index,row in enumerate(rows):
-            tile=QWidget(objectName="surface")
+            tile=QWidget(objectName="tile")
+            tile.setFixedSize(250,72)
             t=QHBoxLayout(tile)
-            t.setContentsMargins(4,4,4,4)
+            t.setContentsMargins(5,4,6,4)
+            t.setSpacing(8)
             b=QToolButton()
             b.setIcon(icon(row.get("icon","folder"),QStyle.StandardPixmap.SP_DirIcon))
-            b.setIconSize(QSize(48,48))
+            b.setIconSize(QSize(52,52))
+            b.setFixedSize(62,62)
             b.setToolTip(row["location"])
             b.clicked.connect(lambda checked=False,r=row:self.open_row(r))
             t.addWidget(b)
             col=QVBoxLayout()
+            col.setContentsMargins(0,8,0,8)
+            col.setSpacing(2)
             name=QPushButton(row["name"])
-            name.setStyleSheet("text-align:left; padding:3px;")
+            name.setStyleSheet("text-align:left; padding:0;")
+            name.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Fixed)
             name.clicked.connect(lambda checked=False,r=row:self.open_row(r))
             col.addWidget(name)
             if "percent" in row:
@@ -423,8 +617,7 @@ class Window(QMainWindow):
             label.setWordWrap(True)
             col.addWidget(label)
             t.addLayout(col,1)
-            grid.addWidget(tile,index//3,index%3)
-        for i in range(3): grid.setColumnStretch(i,1)
+            grid.addWidget(tile,index//columns,index%columns)
         layout.addLayout(grid)
         if not rows: layout.addWidget(QLabel("No locations found. Refresh or enter a server address."))
         layout.addStretch()
@@ -480,12 +673,22 @@ class Window(QMainWindow):
     def toggle_theme(self):
         self.dark=not self.dark
         self.setStyleSheet(stylesheet(self.dark))
+        for b,sym in self.symbols: b.setIcon(symbol(sym,self.dark))
+        self.search_action.setIcon(symbol("search",self.dark))
+        for i in range(self.tabs.count()):
+            b=self.tabs.tabButton(i,QTabBar.ButtonPosition.RightSide)
+            if b: b.setIcon(symbol("close",self.dark))
+
+    def resizeEvent(self,event):
+        super().resizeEvent(event)
+        if hasattr(self,"stack") and self.stack.currentIndex()==1:
+            QTimer.singleShot(0,self.filter_rows)
 
 def main():
     app=QApplication(sys.argv)
     app.setApplicationName("WinXplorer")
     app.setStyle("Fusion")
-    app.setFont(QFont("Noto Sans",10))
+    app.setFont(QFont("Noto Sans",11))
     window=Window()
     window.show()
     if "--smoke-test" in sys.argv:
