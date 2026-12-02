@@ -488,6 +488,19 @@ def main():
     app.setFont(QFont("Noto Sans",10))
     window=Window()
     window.show()
+    if "--smoke-test" in sys.argv:
+        def capture():
+            try:
+                window.grab().save("winxplorer-home.png")
+                window.navigate(PC)
+                window.grab().save("winxplorer-this-pc.png")
+                window.navigate(HOME)
+                print("WinXplorer smoke test: home and drive views constructed")
+                app.exit(0)
+            except Exception as e:
+                print(f"WinXplorer smoke test failed: {e}",file=sys.stderr)
+                app.exit(1)
+        QTimer.singleShot(350,capture)
     sys.exit(app.exec())
 
 if __name__=="__main__":
