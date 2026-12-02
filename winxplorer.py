@@ -5,12 +5,13 @@ import sys
 from pathlib import Path
 import xml.etree.ElementTree as ET
 import json
+import subprocess
 from datetime import datetime
 from urllib.parse import urlparse
 import gi
 gi.require_version("Gio", "2.0")
 from gi.repository import Gio, GLib
-from PyQt6.QtCore import Qt, QThreadPool, QRunnable, QObject, pyqtSignal, QUrl, QStorageInfo, QTimer, QSize, QRectF, QPointF, QEvent
+from PyQt6.QtCore import Qt, QThreadPool, QRunnable, QObject, pyqtSignal, QUrl, QStorageInfo, QTimer, QSize, QRectF, QPointF, QEvent, QProcess
 from PyQt6.QtGui import QIcon, QDesktopServices, QKeySequence, QShortcut, QFont, QPixmap, QPainter, QColor, QPen, QPainterPath, QLinearGradient, QPolygonF, QBrush
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
     QHBoxLayout, QLabel, QToolButton, QPushButton, QLineEdit, QTabBar, QTreeWidget,
@@ -107,6 +108,69 @@ def icon(name, fallback=QStyle.StandardPixmap.SP_FileIcon):
             p.setPen(QPen(QColor("#e1fff7"),1.5)); p.drawEllipse(QRectF(44,33,13,23)); p.drawLine(QPointF(40,44),QPointF(61,44))
     p.end()
     return QIcon(canvas)
+
+def storage_rows():
+    """Read-only inventory: mounted volumes, and ordinary unmounted filesystems."""
+    rows=[]
+    seen=set()
+    devices=set()
+    errors=[]
+    def mounted(path, name, device=""):
+        if path in seen: return
+        st=QStorageInfo(path)
+        if not st.isValid() or not st.isReady() or st.bytesTotal()<=0: return
+        seen.add(path)
+        total=st.bytesTotal(); free=max(0,st.bytesAvailable())
+        rows.append(dict(name="Local Disk (System)" if path=="/" else name,
+            location=uri(path),directory=True,kind="Drive",icon="drive-harddisk",
+            size=f"{size_text(free)} free of {size_text(total)}",
+            percent=max(0,min(100,int(100*(total-free)/total))),device=device,
+            drive=True,mounted=True))
+    mounted("/","Local Disk (System)")
+    try:
+        proc=subprocess.run(["lsblk","--json","--bytes","--output",
+            "NAME,PATH,TYPE,FSTYPE,LABEL,SIZE,MOUNTPOINTS,MODEL,PARTTYPE"],
+            capture_output=True,text=True,check=True,timeout=4)
+        roots=json.loads(proc.stdout).get("blockdevices",[])
+        excluded={"swap","crypto_LUKS","LVM2_member","linux_raid_member","zfs_member","swsuspend","BitLocker"}
+        special_types={"c12a7328-f81f-11d2-ba4b-00a0c93ec93b","21686148-6449-6e6f-744e-656564454649","e3c9e316-0b5c-4db8-817d-f92df00215ae","de94bba4-06d1-4d40-a16a-bfd50179d6ac","0xef","0x27"}
+        def visit(node, model=""):
+            dev=node.get("path") or ""
+            typ=node.get("type") or ""
+            fs=node.get("fstype") or ""
+            model=(node.get("model") or model).strip()
+            label=node.get("label") or ""
+            children=node.get("children") or []
+            points=[p for p in node.get("mountpoints") or [] if p and p.startswith("/")]
+            partition=(node.get("parttype") or "").lower()
+            if dev and typ not in ("loop","rom") and dev not in devices:
+                devices.add(dev)
+                name=label or ((model+" ("+node["name"]+")") if model else node["name"])
+                ordinary=partition not in special_types and fs not in excluded
+                for path in points:
+                    if path in ("/boot","/boot/efi") or path.startswith(("/snap/","/boot/","/var/lib/snapd/","/run/snapd/")): continue
+                    if ordinary: mounted(path,label or (Path(path).name if path!="/" else name),dev)
+                if ordinary and not points and fs and not children:
+                    rows.append(dict(name=name,location="winxplorer:device:"+dev,directory=True,
+                        kind="Unmounted drive",icon="drive-harddisk",size=f"{size_text(node.get('size') or 0)} • Click to mount",
+                        drive=True,mounted=False,device=dev,can_mount=True))
+                elif not points and not children and typ=="disk" and not fs:
+                    rows.append(dict(name=name,location="winxplorer:device:"+dev,directory=True,
+                        kind="No recognised filesystem",icon="drive-harddisk",size=f"{size_text(node.get('size') or 0)} • No filesystem",
+                        drive=True,mounted=False,device=dev,can_mount=False))
+            for child in children: visit(child,model)
+        for node in roots: visit(node)
+    except (OSError,ValueError,subprocess.SubprocessError) as e:
+        errors.append(str(e))
+    # Preserve other real mounted data volumes, including mountpoints outside
+    # /media and /mnt, without listing pseudo-filesystems or container mounts.
+    for st in QStorageInfo.mountedVolumes():
+        path=st.rootPath()
+        dev=bytes(st.device()).decode(errors="replace")
+        if path in ("/boot","/boot/efi") or path.startswith(("/snap/","/boot/","/var/lib/snapd/","/run/snapd/")): continue
+        if dev.startswith("/dev/") and not dev.startswith(("/dev/loop","/dev/ram")):
+            mounted(path,st.displayName() or Path(path).name or path,dev)
+    return rows,errors
 
 def title_for(location):
     if location == HOME: return "Home"
@@ -282,7 +346,8 @@ def stylesheet(dark):
     QTreeWidget::item {{ height: 28px; padding: 1px 6px; border: 1px solid transparent; }}
     QTreeWidget::item:hover {{ background: {hover}; }}
     QTreeWidget::item:selected {{ background: {selected}; color: {fg}; border-color: #607080; }}
-    QTreeWidget#sidebar::item {{ height: 36px; padding-left: 8px; border-radius: 4px; }}
+    QTreeWidget#sidebar::item {{ height: 36px; padding-left: 8px; border-radius: 0; border: none; }}
+    QTreeWidget#sidebar::item:selected {{ background: {selected}; border: none; }}
     QHeaderView::section {{ background: {panel}; color: {muted}; border: 0; border-right: 1px solid {border}; padding: 8px; }}
     QSplitter::handle {{ background: {border}; width: 1px; }}
     QLabel#muted {{ color: {muted}; font-size: 13px; background: transparent; }}
@@ -422,7 +487,7 @@ class Window(QMainWindow):
         self.side.setColumnWidth(1,22)
         self.side.setMinimumWidth(220)
         self.side.setMaximumWidth(320)
-        self.side.itemClicked.connect(lambda item,_: self.navigate(item.data(0,Qt.ItemDataRole.UserRole)))
+        self.side.itemClicked.connect(self.sidebar_clicked)
         entries = [("Home",HOME,"user-home"),("Home folder",uri(str(Path.home())),"folder-home")]
         entries += [(name,uri(user_dir(key,name)),ico) for name,ico,key in FOLDERS]
         entries += [("This PC",PC,"computer"),("Network",NET,"network-workgroup"),("Recycle Bin",TRASH,"user-trash")]
@@ -438,12 +503,9 @@ class Window(QMainWindow):
                 spacer.setFlags(Qt.ItemFlag.NoItemFlags)
                 spacer.setForeground(0,QColor("#555555"))
                 self.side.addTopLevelItem(spacer)
-        for storage in QStorageInfo.mountedVolumes():
-            path=storage.rootPath()
-            if not storage.isValid() or not storage.isReady() or (path!="/" and not path.startswith(("/media/","/mnt/","/run/media/"))): continue
-            child=QTreeWidgetItem([storage.displayName() or path])
-            child.setIcon(0,icon("drive-harddisk")); child.setData(0,Qt.ItemDataRole.UserRole,uri(path))
-            self.pc_item.addChild(child)
+        self.drive_rows,self.drive_errors=storage_rows()
+        self.mount_process=None
+        self.sync_drive_tree()
         self.pc_item.setExpanded(True)
         sidepanel=QWidget(objectName="sidePanel")
         side_layout=QVBoxLayout(sidepanel)
@@ -539,6 +601,53 @@ class Window(QMainWindow):
     def set_sort(self,key,reverse):
         self.sort_key=key; self.sort_reverse=reverse
         self.filter_rows()
+
+    def sync_drive_tree(self):
+        self.pc_item.takeChildren()
+        for row in self.drive_rows:
+            child=QTreeWidgetItem([row["name"]])
+            child.setIcon(0,icon("drive-harddisk"))
+            child.setData(0,Qt.ItemDataRole.UserRole,row["location"])
+            child.setToolTip(0,row.get("size",""))
+            self.pc_item.addChild(child)
+
+    def sidebar_clicked(self,item,column):
+        loc=item.data(0,Qt.ItemDataRole.UserRole)
+        if loc and loc.startswith("winxplorer:device:"):
+            row=next((r for r in self.drive_rows if r["location"]==loc),None)
+            if row: self.open_row(row)
+        elif loc: self.navigate(loc)
+
+    def mount_drive(self,row):
+        if not row.get("can_mount"):
+            QMessageBox.information(self,"Drive", "No ordinary mountable filesystem was detected. Use Ubuntu Disks to inspect this device. WinXplorer will not format or modify partitions.")
+            return
+        if self.mount_process is not None: return
+        dev=row["device"]
+        process=QProcess(self)
+        self.mount_process=process
+        self.status.setText("Mounting "+row["name"]+"…")
+        def complete(code,status):
+            msg=bytes(process.readAllStandardError()).decode(errors="replace")
+            self.mount_process=None
+            process.deleteLater()
+            self.drive_rows,self.drive_errors=storage_rows()
+            self.sync_drive_tree()
+            if code!=0:
+                QMessageBox.warning(self,"Mount drive",msg or "Unable to mount the device.")
+                self.refresh()
+                return
+            mounted=next((r for r in self.drive_rows if r.get("device")==dev and r.get("mounted")),None)
+            if mounted: self.navigate(mounted["location"])
+            else: self.refresh()
+        def failed(error):
+            if error==QProcess.ProcessError.FailedToStart:
+                self.mount_process=None
+                process.deleteLater()
+                QMessageBox.warning(self,"Mount drive","udisksctl is unavailable. Install the udisks2 package.")
+        process.finished.connect(complete)
+        process.errorOccurred.connect(failed)
+        process.start("udisksctl",["mount","--block-device",dev])
 
     def auto_discover(self):
         if self.current()==NET and not self.search.text() and self.pool.activeThreadCount()==0:
@@ -727,18 +836,10 @@ class Window(QMainWindow):
             rows=[dict(name=name,location=uri(user_dir(key,name)),directory=True,kind="Stored locally",icon=ico) for name,ico,key in FOLDERS]
             self.render_result(self.token,rows,"")
         elif loc==PC:
-            rows=[]
-            seen=set()
-            for storage in QStorageInfo.mountedVolumes():
-                path=storage.rootPath()
-                if not storage.isValid() or not storage.isReady() or path in seen: continue
-                if path!="/" and not path.startswith(("/media/","/mnt/","/run/media/")): continue
-                seen.add(path)
-                total=storage.bytesTotal(); free=storage.bytesAvailable()
-                rows.append(dict(name=storage.displayName() or path, location=uri(path),directory=True,
-                    kind="Drive",icon="drive-harddisk",size=f"{size_text(free)} free of {size_text(total)}",
-                    percent=int(100*(total-free)/total) if total>0 else 0))
-            self.render_result(self.token,rows,"")
+            self.drive_rows,self.drive_errors=storage_rows()
+            self.sync_drive_tree()
+            self.render_result(self.token,self.drive_rows,"")
+            if self.drive_errors: self.status.setText(self.status.text()+" • Some device information unavailable")
         else:
             self.pool.start(Scan(self.token,loc,self.signal))
 
@@ -787,17 +888,17 @@ class Window(QMainWindow):
         grid=QGridLayout()
         grid.setHorizontalSpacing(10); grid.setVerticalSpacing(8)
         grid.setAlignment(Qt.AlignmentFlag.AlignTop|Qt.AlignmentFlag.AlignLeft)
-        columns=max(1,min(3 if self.current()==HOME else 5,max(1,self.stack.width()-30)//270))
+        columns=max(1,min(3 if self.current()==HOME else 5,max(1,self.stack.width()-30)//(312 if self.current()==PC else 270)))
         for index,row in enumerate(rows):
             tile=QWidget(objectName="tile")
-            tile.setFixedSize(258,78)
+            tile.setFixedSize(300,88) if self.current()==PC else tile.setFixedSize(258,78)
             t=QHBoxLayout(tile)
             t.setContentsMargins(5,4,6,4)
             t.setSpacing(8)
             b=QToolButton()
             b.setIcon(icon(row.get("icon","folder"),QStyle.StandardPixmap.SP_DirIcon))
-            b.setIconSize(QSize(58,58))
-            b.setFixedSize(66,66)
+            b.setIconSize(QSize(72,72) if self.current()==PC else QSize(58,58))
+            b.setFixedSize(80,80) if self.current()==PC else b.setFixedSize(66,66)
             b.setToolTip(row["location"])
             b.clicked.connect(lambda checked=False,r=row:self.open_row(r))
             t.addWidget(b)
@@ -810,7 +911,8 @@ class Window(QMainWindow):
             name.clicked.connect(lambda checked=False,r=row:self.open_row(r))
             col.addWidget(name)
             if "percent" in row:
-                bar=QProgressBar(); bar.setRange(0,100); bar.setValue(row["percent"]); bar.setTextVisible(False); bar.setFixedHeight(7)
+                bar=QProgressBar(); bar.setRange(0,100); bar.setValue(row["percent"]); bar.setTextVisible(False); bar.setFixedHeight(12)
+                if row["percent"]>=90: bar.setStyleSheet("QProgressBar::chunk { background: #d54b4b; }")
                 col.addWidget(bar)
             label=QLabel(row.get("size") or row.get("kind",""),objectName="tileSub")
             label.setWordWrap(True)
@@ -883,6 +985,9 @@ class Window(QMainWindow):
         self.update_commands()
 
     def open_row(self,row):
+        if row.get("drive") and not row.get("mounted"):
+            self.mount_drive(row)
+            return
         if row["directory"]: self.navigate(row["location"])
         elif not QDesktopServices.openUrl(QUrl(row["location"])):
             QMessageBox.warning(self,"Open","No application could open this file.")
@@ -890,7 +995,7 @@ class Window(QMainWindow):
     def update_commands(self):
         if not hasattr(self,"stack") or not hasattr(self,"recent_table"): return
         row=self.selected()
-        local=bool(row and row["location"].startswith("file://"))
+        local=bool(row and not row.get("drive") and row["location"].startswith("file://"))
         folder=bool(local and row["directory"])
         for key in ("cut","copy","rename","trash"):
             self.file_buttons[key].setEnabled(local and (key not in ("cut","copy") or not folder))
@@ -916,7 +1021,7 @@ class Window(QMainWindow):
 
     def rename_file(self):
         row=self.selected()
-        if not row or not row["location"].startswith("file://"): return
+        if not row or row.get("drive") or not row["location"].startswith("file://"): return
         f=Gio.File.new_for_uri(row["location"])
         name,ok=QInputDialog.getText(self,"Rename","New name:",text=f.get_basename())
         if not ok or not name or name in (".","..") or "/" in name: return
@@ -925,7 +1030,7 @@ class Window(QMainWindow):
 
     def trash_file(self):
         row=self.selected()
-        if not row or not row["location"].startswith("file://"): return
+        if not row or row.get("drive") or not row["location"].startswith("file://"): return
         if QMessageBox.question(self,"Move to Recycle Bin",f'Move {row["name"]} to the Recycle Bin?')!=QMessageBox.StandardButton.Yes: return
         try: Gio.File.new_for_uri(row["location"]).trash(None); self.refresh()
         except GLib.Error as e: QMessageBox.warning(self,"Recycle Bin",str(e))
