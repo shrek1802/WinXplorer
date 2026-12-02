@@ -8,12 +8,12 @@ from urllib.parse import urlparse
 import gi
 gi.require_version("Gio", "2.0")
 from gi.repository import Gio, GLib
-from PyQt6.QtCore import Qt, QThreadPool, QRunnable, QObject, pyqtSignal, QUrl, QStorageInfo, QTimer, QSize
-from PyQt6.QtGui import QIcon, QDesktopServices, QKeySequence, QShortcut, QFont
+from PyQt6.QtCore import Qt, QThreadPool, QRunnable, QObject, pyqtSignal, QUrl, QStorageInfo, QTimer, QSize, QRectF
+from PyQt6.QtGui import QIcon, QDesktopServices, QKeySequence, QShortcut, QFont, QPixmap, QPainter, QColor, QPen
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
     QHBoxLayout, QLabel, QToolButton, QPushButton, QLineEdit, QTabBar, QTreeWidget,
     QTreeWidgetItem, QSplitter, QProgressBar, QMenu, QMessageBox, QHeaderView,
-    QStyle, QFrame)
+    QStyle, QFrame, QScrollArea, QStackedWidget, QGridLayout)
 
 HOME = "winxplorer:home"
 PC = "winxplorer:pc"
@@ -41,6 +41,30 @@ def size_text(n):
         n /= 1024
 
 def icon(name, fallback=QStyle.StandardPixmap.SP_FileIcon):
+    # Original geometric artwork for the most important shell icons.
+    if name.startswith("folder") or name in ("user-home","user-desktop","computer","drive-harddisk","network-workgroup"):
+        canvas=QPixmap(64,64)
+        canvas.fill(Qt.GlobalColor.transparent)
+        p=QPainter(canvas)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(Qt.PenStyle.NoPen)
+        if name.startswith("folder") or name=="user-home":
+            p.setBrush(QColor("#d9a13a")); p.drawRoundedRect(QRectF(4,11,28,23),5,5)
+            p.setBrush(QColor("#e8b64c")); p.drawRoundedRect(QRectF(4,18,56,41),5,5)
+            p.setBrush(QColor("#fff0bf")); p.drawRoundedRect(QRectF(9,22,46,29),3,3)
+            p.setBrush(QColor("#ffd16a")); p.drawRoundedRect(QRectF(4,30,56,29),5,5)
+        elif name=="drive-harddisk":
+            p.setBrush(QColor("#aeb7c3")); p.drawRoundedRect(QRectF(6,14,52,38),7,7)
+            p.setBrush(QColor("#e2e7ed")); p.drawRoundedRect(QRectF(9,17,46,24),4,4)
+            p.setBrush(QColor("#536474")); p.drawRoundedRect(QRectF(9,42,46,7),2,2)
+            p.setBrush(QColor("#68c7a0")); p.drawEllipse(QRectF(45,44,4,4))
+        else:
+            p.setBrush(QColor("#a9b7c6")); p.drawRoundedRect(QRectF(5,6,54,40),4,4)
+            p.setBrush(QColor("#2478bd")); p.drawRoundedRect(QRectF(9,10,46,32),2,2)
+            p.setBrush(QColor("#67b6e7")); p.drawRoundedRect(QRectF(10,11,43,15),2,2)
+            p.setBrush(QColor("#a9b7c6")); p.drawRect(QRectF(28,46,8,10)); p.drawRoundedRect(QRectF(18,55,28,4),2,2)
+        p.end()
+        return QIcon(canvas)
     result = QIcon.fromTheme(name)
     return result if not result.isNull() else QApplication.style().standardIcon(fallback)
 
@@ -206,7 +230,14 @@ class Window(QMainWindow):
         self.table.itemDoubleClicked.connect(lambda item,_: self.open_item(item))
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self.context_menu)
-        right.addWidget(self.table,1)
+        self.stack=QStackedWidget()
+        self.stack.addWidget(self.table)
+        self.tile_scroll=QScrollArea()
+        self.tile_scroll.setWidgetResizable(True)
+        self.tile_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.stack.addWidget(self.tile_scroll)
+        right.addWidget(self.stack,1)
+        self.details_only=False
         self.status = QLabel("Ready",objectName="muted")
         right.addWidget(self.status)
         split.addWidget(surface)
@@ -222,6 +253,13 @@ class Window(QMainWindow):
             shortcut.activated.connect(cb)
             self.shortcuts.append(shortcut)
         self.add_tab(HOME)
+        self.network_timer=QTimer(self)
+        self.network_timer.timeout.connect(self.auto_discover)
+        self.network_timer.start(30000)
+
+    def auto_discover(self):
+        if self.current()==NET and not self.search.text() and self.pool.activeThreadCount()==0:
+            self.refresh()
 
     def button(self,text,callback,tip=None):
         b=QPushButton(text)
@@ -299,6 +337,7 @@ class Window(QMainWindow):
         self.address.setText(display)
         self.search.clear()
         self.rows=[]
+        self.stack.setCurrentIndex(0)
         self.table.clear()
         self.status.setText("Loading…")
         if loc==HOME:
@@ -334,6 +373,12 @@ class Window(QMainWindow):
         if not hasattr(self,"table"): return
         term=self.search.text().casefold()
         self.table.clear()
+        visible=[r for r in self.rows if term in r["name"].casefold()]
+        if self.current() in (HOME,PC,NET) and not self.details_only:
+            self.render_tiles(visible)
+            self.status.setText(f"{len(visible)} items" + (" • F5 to refresh network discovery" if self.current()==NET else ""))
+            return
+        self.stack.setCurrentIndex(0)
         count=0
         for row in self.rows:
             if term not in row["name"].casefold(): continue
@@ -344,6 +389,53 @@ class Window(QMainWindow):
             count+=1
         self.status.setText(f"{count} items" + (" • Refresh to discover network devices" if self.current()==NET else ""))
 
+    def render_tiles(self,rows):
+        page=QWidget(objectName="surface")
+        layout=QVBoxLayout(page)
+        layout.setContentsMargins(4,8,4,8)
+        layout.setSpacing(12)
+        label=QLabel({HOME:"Quick access",PC:"Devices and drives",NET:"Discovered network locations"}[self.current()],objectName="heading")
+        layout.addWidget(label)
+        line=QFrame()
+        line.setFrameShape(QFrame.Shape.HLine)
+        layout.addWidget(line)
+        grid=QGridLayout()
+        grid.setHorizontalSpacing(12); grid.setVerticalSpacing(12)
+        for index,row in enumerate(rows):
+            tile=QWidget(objectName="surface")
+            t=QHBoxLayout(tile)
+            t.setContentsMargins(4,4,4,4)
+            b=QToolButton()
+            b.setIcon(icon(row.get("icon","folder"),QStyle.StandardPixmap.SP_DirIcon))
+            b.setIconSize(QSize(48,48))
+            b.setToolTip(row["location"])
+            b.clicked.connect(lambda checked=False,r=row:self.open_row(r))
+            t.addWidget(b)
+            col=QVBoxLayout()
+            name=QPushButton(row["name"])
+            name.setStyleSheet("text-align:left; padding:3px;")
+            name.clicked.connect(lambda checked=False,r=row:self.open_row(r))
+            col.addWidget(name)
+            if "percent" in row:
+                bar=QProgressBar(); bar.setRange(0,100); bar.setValue(row["percent"]); bar.setTextVisible(False); bar.setFixedHeight(7)
+                col.addWidget(bar)
+            label=QLabel(row.get("size") or row.get("kind",""),objectName="muted")
+            label.setWordWrap(True)
+            col.addWidget(label)
+            t.addLayout(col,1)
+            grid.addWidget(tile,index//3,index%3)
+        for i in range(3): grid.setColumnStretch(i,1)
+        layout.addLayout(grid)
+        if not rows: layout.addWidget(QLabel("No locations found. Refresh or enter a server address."))
+        layout.addStretch()
+        self.tile_scroll.setWidget(page)
+        self.stack.setCurrentIndex(1)
+
+    def open_row(self,row):
+        if row["directory"]: self.navigate(row["location"])
+        elif not QDesktopServices.openUrl(QUrl(row["location"])):
+            QMessageBox.warning(self,"Open","No application could open this file.")
+
     def selected(self):
         item=self.table.currentItem()
         return item.data(0,Qt.ItemDataRole.UserRole) if item else None
@@ -351,9 +443,7 @@ class Window(QMainWindow):
     def open_item(self,item):
         row=item.data(0,Qt.ItemDataRole.UserRole)
         if not row: return
-        if row["directory"]: self.navigate(row["location"])
-        elif not QDesktopServices.openUrl(QUrl(row["location"])):
-            QMessageBox.warning(self,"Open","No application could open this file.")
+        self.open_row(row)
 
     def open_selected(self):
         if self.table.currentItem(): self.open_item(self.table.currentItem())
@@ -380,8 +470,12 @@ class Window(QMainWindow):
         menu.exec(self.table.viewport().mapToGlobal(point))
 
     def toggle_details(self):
-        hidden=not self.table.isColumnHidden(1)
-        for idx in (1,2,3): self.table.setColumnHidden(idx,hidden)
+        if self.current() in (HOME,PC,NET):
+            self.details_only=not self.details_only
+            self.filter_rows()
+        else:
+            hidden=not self.table.isColumnHidden(1)
+            for idx in (1,2,3): self.table.setColumnHidden(idx,hidden)
 
     def toggle_theme(self):
         self.dark=not self.dark
