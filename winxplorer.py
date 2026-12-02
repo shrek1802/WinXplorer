@@ -506,10 +506,9 @@ class Window(QMainWindow):
         self.storage_result=StorageResult()
         self.storage_result.ready.connect(self.storage_finished)
         self.storage_busy=False
-        self.storage_updated=0
+        self.storage_rescan=False
         self.pending_mount=None
         self.rows = []
-        self.render_serial=0
         self.render_queue=[]
         self.clipboard_cached=None
         self.resize_timer=QTimer(self)
@@ -745,14 +744,19 @@ class Window(QMainWindow):
         self.sort_key=key; self.sort_reverse=reverse
         self.filter_rows()
 
-    def request_storage(self):
-        if self.storage_busy: return
+    def request_storage(self,force=False):
+        if self.storage_busy:
+            if force: self.storage_rescan=True
+            return
         self.storage_busy=True
         self.pool.start(StorageScan(self.storage_result))
 
     def storage_finished(self,rows,errors):
         self.storage_busy=False
-        self.storage_updated=time.monotonic()
+        if self.storage_rescan:
+            self.storage_rescan=False
+            self.request_storage()
+            return
         # Retain the last successful inventory on an unexpected scan failure.
         if rows or not errors: self.drive_rows=rows
         self.drive_errors=errors
@@ -765,6 +769,8 @@ class Window(QMainWindow):
             if mounted and self.current()==origin:
                 self.navigate(mounted["location"])
                 return
+            if not mounted and self.current()==origin:
+                QMessageBox.information(self,"Mount drive","Mount completed, but the mounted location was not found. Refresh This PC to try again.")
         if self.current()==PC:
             self.render_result(self.token,self.drive_rows,"")
             if self.drive_errors: self.status.setText(self.status.text()+" • Some device information unavailable")
@@ -814,7 +820,7 @@ class Window(QMainWindow):
                 self.refresh()
                 return
             self.pending_mount=(dev,origin)
-            self.request_storage()
+            self.request_storage(force=True)
         def failed(error):
             if error==QProcess.ProcessError.FailedToStart:
                 self.mount_process=None
