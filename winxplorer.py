@@ -6,6 +6,9 @@ from pathlib import Path
 import xml.etree.ElementTree as ET
 import json
 import subprocess
+import shutil
+import stat
+from explorer_context import ExplorerMenu
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from network_discovery import discover_wsd, discover_mdns, merge_rows
@@ -14,7 +17,7 @@ from urllib.parse import urlparse
 import gi
 gi.require_version("Gio", "2.0")
 from gi.repository import Gio, GLib
-from PyQt6.QtCore import Qt, QThreadPool, QRunnable, QObject, pyqtSignal, QUrl, QStorageInfo, QTimer, QSize, QRectF, QPointF, QEvent, QProcess
+from PyQt6.QtCore import Qt, QThreadPool, QRunnable, QObject, pyqtSignal, QUrl, QStorageInfo, QTimer, QSize, QRectF, QPointF, QEvent, QProcess, QMimeData, QByteArray
 from PyQt6.QtGui import QIcon, QDesktopServices, QKeySequence, QShortcut, QFont, QPixmap, QPainter, QColor, QPen, QPainterPath, QLinearGradient, QPolygonF, QBrush
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
     QHBoxLayout, QLabel, QToolButton, QPushButton, QLineEdit, QTabBar, QTreeWidget,
@@ -238,6 +241,41 @@ def gio_rows(location, timeout=12):
         return rows,prefix+str(e)
     finally: timer.cancel()
 
+class TransferResult(QObject):
+    done=pyqtSignal(str,bool,str,str)
+
+class LocalTransfer(QRunnable):
+    def __init__(self,source_uri,destination_uri,move,signal):
+        super().__init__()
+        self.source_uri,self.destination_uri,self.move,self.signal=source_uri,destination_uri,move,signal
+    def run(self):
+        error=""
+        try:
+            source=Gio.File.new_for_uri(self.source_uri)
+            directory=Gio.File.new_for_uri(self.destination_uri)
+            src=source.get_path(); parent=directory.get_path()
+            if not src or not parent or not os.path.isdir(parent) or not os.path.lexists(src):
+                raise ValueError("Source or destination is not an accessible local path.")
+            if not source.get_basename() or os.path.realpath(src)=="/":
+                raise ValueError("Cannot transfer a filesystem root.")
+            target=directory.get_child(source.get_basename())
+            dst=target.get_path()
+            if os.path.lexists(dst): raise FileExistsError("An item with that name already exists. Nothing was overwritten.")
+            if os.path.isdir(src) and not os.path.islink(src):
+                real_source=os.path.realpath(src)
+                if os.path.commonpath([real_source,os.path.realpath(parent)])==real_source:
+                    raise ValueError("Cannot copy or move a folder into itself.")
+            flags=Gio.FileCopyFlags.NOFOLLOW_SYMLINKS
+            if self.move:
+                source.move(target,flags|Gio.FileCopyFlags.NO_FALLBACK_FOR_MOVE,None,None,None)
+            elif os.path.isdir(src) and not os.path.islink(src):
+                shutil.copytree(src,dst,symlinks=True,dirs_exist_ok=False)
+            elif os.path.islink(src) or os.path.isfile(src):
+                source.copy(target,flags,None,None,None)
+            else: raise ValueError("This file type cannot be copied.")
+        except Exception as e: error=str(e)
+        self.signal.done.emit(self.source_uri,self.move,self.destination_uri,error)
+
 class Scan(QRunnable):
     def __init__(self, token, location, signal):
         super().__init__()
@@ -310,6 +348,12 @@ def symbol(name, dark=True):
         p.drawRoundedRect(QRectF(3,5,14,15),2,2); line(10,12,21,12); line(17,8,21,12); line(17,16,21,12)
     elif name=="network":
         p.drawRoundedRect(QRectF(3,3,18,12),2,2); line(12,15,12,20); line(7,20,17,20)
+    elif name=="terminal":
+        p.drawRoundedRect(QRectF(3,4,18,16),2,2); line(7,9,11,12); line(11,12,7,15); line(13,15,17,15)
+    elif name=="star":
+        path=QPainterPath(); path.moveTo(12,3)
+        for x,y in ((15,9),(22,9),(17,14),(19,21),(12,17),(5,21),(7,14),(2,9),(9,9),(12,3)): path.lineTo(x,y)
+        p.drawPath(path)
     elif name=="more":
         for x in (5,12,19): p.drawEllipse(QRectF(x-0.8,11.2,1.6,1.6))
     p.end()
@@ -418,6 +462,9 @@ class Window(QMainWindow):
         self.dark = True
         self.home_mode="Recent"
         self.clipboard_file=None
+        self.transfer_busy=False
+        self.transfer_result=TransferResult()
+        self.transfer_result.done.connect(self.transfer_finished)
         self.remote_mount=None
         self.mount_attempted=set()
         self.favorites_path=Path(os.environ.get("XDG_CONFIG_HOME",str(Path.home()/".config")))/"winxplorer"/"favorites.json"
@@ -605,6 +652,7 @@ class Window(QMainWindow):
             shortcut.activated.connect(cb)
             self.shortcuts.append(shortcut)
         self.add_tab(HOME)
+        QApplication.clipboard().dataChanged.connect(self.update_commands)
         self.network_timer=QTimer(self)
         self.network_timer.timeout.connect(self.auto_discover)
         self.network_timer.start(30000)
@@ -770,7 +818,7 @@ class Window(QMainWindow):
             self.status.setText(str(e))
 
     def auto_discover(self):
-        if self.current()==NET and not self.search.text() and self.pool.activeThreadCount()==0:
+        if self.current()==NET and not self.search.text() and self.pool.activeThreadCount()==0 and QApplication.activePopupWidget() is None:
             self.refresh()
 
     def button(self,text,callback,tip=None):
@@ -841,8 +889,9 @@ class Window(QMainWindow):
         if isinstance(button,QWidget): menu.exec(button.mapToGlobal(button.rect().bottomLeft()))
         else: menu.exec(self.mapToGlobal(self.rect().topRight()))
 
-    def new_folder(self):
-        if not self.current().startswith("file://"): return
+    def new_folder(self,location=None):
+        location=location or self.current()
+        if not location.startswith("file://"): return
         name,ok=QInputDialog.getText(self,"New folder","Folder name:",text="New folder")
         if not ok: return
         name=name.strip()
@@ -850,7 +899,7 @@ class Window(QMainWindow):
             QMessageBox.warning(self,"New folder","Enter a valid folder name.")
             return
         try:
-            Gio.File.new_for_uri(self.current()).get_child(name).make_directory(None)
+            Gio.File.new_for_uri(location).get_child(name).make_directory(None)
             self.refresh()
         except GLib.Error as e:
             QMessageBox.warning(self,"New folder",str(e))
@@ -1061,6 +1110,9 @@ class Window(QMainWindow):
             col.addWidget(label)
             if self.current()==HOME: col.addWidget(QLabel("⌖",objectName="pinMark"))
             t.addLayout(col,1)
+            for widget in (tile,b,name,label):
+                widget.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+                widget.customContextMenuRequested.connect(lambda point,w=widget,r=row:self.show_context(w.mapToGlobal(point),r))
             n=group_index if self.current()==NET else index
             grid.addWidget(tile,n//columns,n%columns)
             group_index+=1
@@ -1124,6 +1176,8 @@ class Window(QMainWindow):
                 message={"Recent":"No recent local files in Ubuntu's history.","Favourites":"Right-click a file and choose Add to favourites.","Shared":"No mounted network shares. Open Network to discover available locations."}[self.home_mode]
                 layout.addWidget(QLabel(message,objectName="muted"))
         if self.current()!=HOME: layout.addStretch()
+        page.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        page.customContextMenuRequested.connect(lambda point,w=page:self.show_context(w.mapToGlobal(point),None))
         self.tile_scroll.setWidget(page)
         self.stack.setCurrentIndex(1)
         self.update_commands()
@@ -1136,45 +1190,80 @@ class Window(QMainWindow):
         elif not QDesktopServices.openUrl(QUrl(row["location"])):
             QMessageBox.warning(self,"Open","No application could open this file.")
 
+    def local_actionable(self,row):
+        if not row or row.get("drive") or not row["location"].startswith("file://"): return False
+        path=Gio.File.new_for_uri(row["location"]).get_path()
+        return bool(path and os.path.abspath(path)!="/" and os.path.lexists(path))
+
+    def clipboard_source(self):
+        mime=QApplication.clipboard().mimeData()
+        if mime is None: return None
+        if mime.hasFormat("x-special/gnome-copied-files"):
+            lines=bytes(mime.data("x-special/gnome-copied-files")).decode("utf-8",errors="replace").splitlines()
+            if len(lines)!=2 or lines[0] not in ("cut","copy"): return None
+            url=QUrl(lines[1]); move=lines[0]=="cut"
+        elif mime.hasUrls():
+            urls=mime.urls()
+            if len(urls)!=1: return None
+            url=urls[0]
+            move=mime.hasFormat("application/x-kde-cutselection") and bytes(mime.data("application/x-kde-cutselection"))==b"1"
+        else: return None
+        if not url.isLocalFile() or not os.path.isabs(url.toLocalFile()): return None
+        return url.toString(QUrl.ComponentFormattingOption.FullyEncoded),move
+
     def update_commands(self):
         if not hasattr(self,"stack") or not hasattr(self,"recent_table"): return
         row=self.selected()
-        local=bool(row and not row.get("drive") and row["location"].startswith("file://"))
-        folder=bool(local and row["directory"])
+        local=self.local_actionable(row)
         for key in ("cut","copy","rename","trash"):
-            self.file_buttons[key].setEnabled(local and (key not in ("cut","copy") or not folder))
+            self.file_buttons[key].setEnabled(local and not self.transfer_busy)
         self.file_buttons["share"].setEnabled(bool(row))
-        self.file_buttons["paste"].setEnabled(bool(self.clipboard_file and self.current().startswith("file://")))
+        self.file_buttons["paste"].setEnabled(bool(not self.transfer_busy and self.clipboard_source() and self.current().startswith("file://")))
 
-    def stage_file(self,move):
-        row=self.selected()
-        if row and not row["directory"] and row["location"].startswith("file://"):
-            self.clipboard_file=(row["location"],move); self.update_commands()
+    def stage_file(self,move,row=None):
+        row=row if row is not None else self.selected()
+        if not self.local_actionable(row) or self.transfer_busy: return
+        location=row["location"]
+        mime=QMimeData()
+        mime.setUrls([QUrl(location)])
+        mime.setData("x-special/gnome-copied-files",QByteArray((("cut" if move else "copy")+"\\n"+location).encode("utf-8")))
+        mime.setData("application/x-kde-cutselection",QByteArray(b"1" if move else b"0"))
+        QApplication.clipboard().setMimeData(mime)
+        self.update_commands()
 
-    def paste_file(self):
-        if not self.clipboard_file or not self.current().startswith("file://"): return
-        source_uri,move=self.clipboard_file
-        source=Gio.File.new_for_uri(source_uri)
-        target=Gio.File.new_for_uri(self.current()).get_child(source.get_basename())
-        if source.equal(target): return
-        try:
-            if move: source.move(target,Gio.FileCopyFlags.NONE,None,None,None); self.clipboard_file=None
-            else: source.copy(target,Gio.FileCopyFlags.NONE,None,None,None)
-            self.refresh()
-        except GLib.Error as e: QMessageBox.warning(self,"File transfer",str(e))
+    def paste_file(self,destination=None):
+        destination=destination or self.current()
+        source=self.clipboard_source()
+        if not source or self.transfer_busy or not destination.startswith("file://"): return
+        path=Gio.File.new_for_uri(destination).get_path()
+        if not path or not os.path.isdir(path): return
+        self.transfer_busy=True
+        self.update_commands()
+        self.status.setText("Moving…" if source[1] else "Copying…")
+        self.pool.start(LocalTransfer(source[0],destination,source[1],self.transfer_result))
 
-    def rename_file(self):
-        row=self.selected()
-        if not row or row.get("drive") or not row["location"].startswith("file://"): return
+    def transfer_finished(self,source_uri,move,destination,error):
+        self.transfer_busy=False
+        if error:
+            QMessageBox.warning(self,"File transfer",error+"\\nIf a folder copy was interrupted, check the destination for a partial copy.")
+        elif move and self.clipboard_source()==(source_uri,True):
+            QApplication.clipboard().clear()
+        self.refresh()
+        if not error: self.status.setText("Move complete" if move else "Copy complete")
+        self.update_commands()
+
+    def rename_file(self,row=None):
+        row=row if row is not None else self.selected()
+        if not self.local_actionable(row) or self.transfer_busy: return
         f=Gio.File.new_for_uri(row["location"])
         name,ok=QInputDialog.getText(self,"Rename","New name:",text=f.get_basename())
         if not ok or not name or name in (".","..") or "/" in name: return
         try: f.set_display_name(name,None); self.refresh()
         except GLib.Error as e: QMessageBox.warning(self,"Rename",str(e))
 
-    def trash_file(self):
-        row=self.selected()
-        if not row or row.get("drive") or not row["location"].startswith("file://"): return
+    def trash_file(self,row=None):
+        row=row if row is not None else self.selected()
+        if not self.local_actionable(row) or self.transfer_busy: return
         if QMessageBox.question(self,"Move to Recycle Bin",f'Move {row["name"]} to the Recycle Bin?')!=QMessageBox.StandardButton.Yes: return
         try: Gio.File.new_for_uri(row["location"]).trash(None); self.refresh()
         except GLib.Error as e: QMessageBox.warning(self,"Recycle Bin",str(e))
@@ -1184,9 +1273,6 @@ class Window(QMainWindow):
         self.filter_rows()
 
     def recent_menu(self,widget,point):
-        item=widget.itemAt(point)
-        if not item: return
-        widget.setCurrentItem(item)
         self.context_for(widget,point)
 
     def selected(self):
@@ -1195,8 +1281,8 @@ class Window(QMainWindow):
         items=widget.selectedItems()
         return items[0].data(0,Qt.ItemDataRole.UserRole) if items else None
 
-    def toggle_favourite(self):
-        row=self.selected()
+    def toggle_favourite(self,row=None):
+        row=row if row is not None else self.selected()
         if not row: return
         loc=row["location"]
         if loc in self.favorites: self.favorites.remove(loc)
@@ -1217,33 +1303,120 @@ class Window(QMainWindow):
         row=self.selected()
         if row: self.open_row(row)
 
-    def copy_path(self):
-        row=self.selected()
-        location=row["location"] if row else self.current()
-        if location not in (HOME,PC):
+    def copy_path(self,row=None,location=None):
+        if location is None:
+            row=row if row is not None else self.selected()
+            location=row["location"] if row else self.current()
+        if location not in (HOME,PC) and not location.startswith("winxplorer:"):
             QApplication.clipboard().setText(Gio.File.new_for_uri(location).get_parse_name())
 
-    def properties(self):
-        row=self.selected()
-        if row:
-            QMessageBox.information(self,"Properties",f'{row["name"]}\n{row.get("kind","")}\n{row.get("size","")}\n{row["location"]}')
+    def properties(self,row=None):
+        row=row if row is not None else self.selected()
+        if not row: return
+        lines=[row["name"],row.get("kind",""),row.get("size",""),row["location"]]
+        if row["location"].startswith("file://"):
+            path=Gio.File.new_for_uri(row["location"]).get_path()
+            try:
+                info=os.lstat(path)
+                import pwd,grp
+                try: owner=pwd.getpwuid(info.st_uid).pw_name
+                except KeyError: owner=str(info.st_uid)
+                try: group=grp.getgrgid(info.st_gid).gr_name
+                except KeyError: group=str(info.st_gid)
+                lines.extend(["","Permissions: "+stat.filemode(info.st_mode),
+                    "Owner: "+owner,"Group: "+group,
+                    "Modified: "+datetime.fromtimestamp(info.st_mtime).strftime("%d/%m/%Y %H:%M")])
+            except (OSError,ValueError,OverflowError): pass
+        QMessageBox.information(self,"Properties","\\n".join(lines))
+
+    def open_terminal(self,location):
+        path=Gio.File.new_for_uri(location).get_path() if location.startswith("file://") else None
+        if not path or not os.path.isdir(path): return
+        for command in (["xdg-terminal-exec"],["gnome-terminal","--working-directory",path],
+                        ["kgx","--working-directory",path],["xfce4-terminal","--working-directory",path],
+                        ["konsole","--workdir",path],["xterm"]):
+            if shutil.which(command[0]):
+                try: subprocess.Popen(command,cwd=path,start_new_session=True); return
+                except OSError: continue
+        QMessageBox.warning(self,"Open in Terminal","No supported terminal application was found.")
+
+    def open_with(self,row):
+        try:
+            file=Gio.File.new_for_uri(row["location"])
+            info=file.query_info("standard::content-type",Gio.FileQueryInfoFlags.NONE,None)
+            apps=[app for app in Gio.AppInfo.get_all_for_type(info.get_content_type()) if app.should_show()]
+            if not apps:
+                QMessageBox.information(self,"Open with","No registered applications were found for this file type."); return
+            labels=[f"{app.get_display_name()} ({app.get_id() or app.get_executable()})" for app in apps]
+            label,ok=QInputDialog.getItem(self,"Open with","Choose an installed application:",labels,0,False)
+            if ok: apps[labels.index(label)].launch([file],None)
+        except GLib.Error as e: QMessageBox.warning(self,"Open with",str(e))
 
     def context_menu(self,point):
-        item=self.table.itemAt(point)
-        if not item: return
-        self.table.setCurrentItem(item)
         self.context_for(self.table,point)
 
     def context_for(self,widget,point):
-        row=self.selected()
-        if not row: return
-        menu=QMenu(self)
-        menu.addAction("Open",self.open_selected)
-        menu.addAction("Copy path",self.copy_path)
-        if row["location"].startswith("file://"):
-            menu.addAction("Remove from favourites" if row["location"] in self.favorites else "Add to favourites",self.toggle_favourite)
-        menu.addAction("Properties",self.properties)
-        menu.exec(widget.viewport().mapToGlobal(point))
+        item=widget.itemAt(point)
+        if item:
+            widget.setCurrentItem(item)
+            row=item.data(0,Qt.ItemDataRole.UserRole)
+        else:
+            widget.clearSelection()
+            row=None
+        self.show_context(widget.viewport().mapToGlobal(point),row)
+
+    def show_context(self,position,row=None,classic=False):
+        current=self.current()
+        location=row["location"] if row else current
+        local=bool(location.startswith("file://"))
+        folder=bool(row["directory"] if row else local)
+        # Home shortcuts are links to the real folders, not deletable pins.
+        shortcut=bool(row and row.get("kind")=="Stored locally")
+        actionable=self.local_actionable(row) and not shortcut and not self.transfer_busy
+        paste_target=location if folder and local else current
+        paste_ok=bool(not self.transfer_busy and self.clipboard_source() and paste_target.startswith("file://"))
+        can_path=not location.startswith("winxplorer:")
+        menu=ExplorerMenu(self,self.dark,lambda name:symbol(name,self.dark))
+        commands=[
+            ("cut","Cut",lambda:self.stage_file(True,row),actionable),
+            ("copy","Copy",lambda:self.stage_file(False,row),actionable),
+            ("paste","Paste",lambda:self.paste_file(paste_target),paste_ok),
+            ("rename","Rename",lambda:self.rename_file(row),actionable),
+            ("share","Path",lambda:self.copy_path(location=location),can_path),
+            ("trash","Delete",lambda:self.trash_file(row),actionable)]
+        if not classic: menu.strip(commands)
+        else:
+            for sym,label,callback,enabled in commands:
+                menu.entry("Move to Recycle Bin" if sym=="trash" else ("Copy as path" if sym=="share" else label),callback,sym,enabled)
+            menu.addSeparator()
+        if row:
+            menu.entry("Open",lambda:self.open_row(row),"open")
+            if folder and not location.startswith("winxplorer:"):
+                menu.entry("Open in new tab",lambda:self.add_tab(location),"new")
+                menu.entry("Open in new window",lambda:subprocess.Popen([sys.executable,os.path.abspath(__file__),"--location",location],start_new_session=True),"open")
+            if local and not folder: menu.entry("Open with…",lambda:self.open_with(row),"open")
+            if local and folder:
+                menu.entry("Open in Terminal",lambda:self.open_terminal(location),"terminal")
+                menu.entry("New folder",lambda:self.new_folder(location),"new")
+            if local and not row.get("drive"):
+                menu.entry("Remove from favourites" if location in self.favorites else "Add to favourites",lambda:self.toggle_favourite(row),"star")
+            if not classic:
+                menu.addSeparator()
+                if can_path: menu.entry("Copy as path",lambda:self.copy_path(location=location),"copy")
+            menu.entry("Properties",lambda:self.properties(row),"properties")
+        else:
+            if local:
+                menu.entry("New folder",lambda:self.new_folder(current),"new")
+                menu.entry("Open in Terminal",lambda:self.open_terminal(current),"terminal")
+            menu.entry("Refresh",self.refresh,"refresh")
+            menu.entry("Sort by",self.sort_menu,"sort")
+            menu.entry("View",self.toggle_details,"view")
+            if current==NET: menu.entry("Connect to server",self.connect_server,"network")
+            if local: menu.entry("Properties",lambda:self.properties(dict(name=title_for(current),location=current,directory=True,kind="File folder")),"properties")
+        if not classic:
+            menu.addSeparator()
+            menu.entry("Show more options",lambda:self.show_context(position,row,True),"more")
+        menu.run(position)
 
     def toggle_details(self):
         if self.current() in (HOME,PC,NET):
@@ -1275,6 +1448,9 @@ def main():
     app.setFont(QFont("Noto Sans",11))
     window=Window()
     window.show()
+    if "--location" in sys.argv:
+        index=sys.argv.index("--location")+1
+        if index<len(sys.argv): window.navigate(sys.argv[index])
     if "--smoke-test" in sys.argv:
         def capture():
             try:
